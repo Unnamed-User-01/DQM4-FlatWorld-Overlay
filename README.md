@@ -1,10 +1,10 @@
-# DQM4 Flat World & Monster Overlay (v3.4)
+# DQM4 Flat World & Monster Overlay
 
 A lightweight, standalone native C++ (`winhttp.dll`) mod for **DRAGON QUEST MONSTERS: The Withered World** (PC / Steam, Unreal Engine 5.6).
 
 It combines two independently toggleable features inside a single drop-in DLL with a dark floating **two-tab in-game settings window (`F9`)**:
 1. **Flat World & Graphics Tweaks** — adjustable world curvature, curve edge fix, horizon fog opacity/distance, rim lighting, depth of field, FOV offset, full terrain detail (LOD 0), and live draw/shadow/monster spawn distance scaling.
-2. **Field Monster Info Overlay** — GPU-accelerated overhead cards above field monsters showing level, localized name, size, family icon & name, official rank (`G`–`X`), Monsterpedia status (`New` / `Seen` / `Recruited`), and spoiler-free Common & Rare drops (shown only once recruited).
+2. **Field Monster Info Overlay** — GPU-accelerated overhead cards above field monsters showing level, localized name, size, family icon & name, official rank (`G`–`X`), currently owned count (Main Party + Reserve + Monster Paddock), Monsterpedia status (`New` / `Seen` / `Recruited`), and spoiler-free Common & Rare drops (shown only once recruited).
 
 **Zero dependencies**: no UE4SS, no Mod Hub, no Lua runtime, and no game archives or save files modified. Coexists cleanly with `dsound.dll` mods such as *DQM4UltrawideFix*.
 
@@ -26,9 +26,12 @@ It combines two independently toggleable features inside a single drop-in DLL wi
   - Scales monster spawn distance **live without restarting the game** (without touching `DT_FieldMap` or breaking teleport/healing roots).
 - **Monster Marathon DLC Safe**: automatically restores vanilla curvature & culling while a *Monster Marathon* race is active, then re-applies your settings afterward.
 
-<img width="3440" height="1440" alt="flatworld-vanilla" src="https://github.com/user-attachments/assets/02bebe7a-3b04-439e-828a-b52ac8377d36" />
-<img width="1211" height="1029" alt="flatworld-options" src="https://github.com/user-attachments/assets/8bd92365-a0b3-48c3-a16a-98f609764793" />
-<img width="3440" height="1440" alt="flatworld-modded" src="https://github.com/user-attachments/assets/c703cfdc-231b-4c83-bc5b-171113c5692e" />
+Mod settings :  
+<img width="1211" height="1029" alt="flatworld-options" src="https://github.com/user-attachments/assets/8bd92365-a0b3-48c3-a16a-98f609764793" />  
+Vanilla :  
+<img width="3440" height="1440" alt="flatworld-vanilla" src="https://github.com/user-attachments/assets/02bebe7a-3b04-439e-828a-b52ac8377d36" />  
+Default mod settings :  
+<img width="3440" height="1440" alt="flatworld-modded" src="https://github.com/user-attachments/assets/c703cfdc-231b-4c83-bc5b-171113c5692e" />  
 
 ### Tab 2 — Field Monster Info Overlay
 - **Controls**: press **`LB` (Run 2)** on controller or **`Left Alt`** on keyboard while exploring a map.
@@ -37,6 +40,7 @@ It combines two independently toggleable features inside a single drop-in DLL wi
   - **Level & Monster Name**
   - **Size Badge** (`S`/`L`, or `P`/`G` in French/Italian/Spanish)
   - **Family Icon + Family Name** & **Official Rank (`G`–`X`)**
+  - **Owned Copy Counter**: language-independent box icon + `×N` badge showing how many copies you currently own across Main Party, Reserve, and Monster Paddock
   - **Monsterpedia Status**: `★ New` (orange), `● Seen` (blue), or `✓ Recruited` (green)
   - **Common & Rare Drops (Spoiler-Free)**: displayed only for monsters already recruited in your Monsterpedia (toggleable).
 - **Full 9-Language Native Localization**: automatically reads monster names, families, drops, and official UI labels (`Lv.`, `Rank`, `Common`, `Rare`) directly from the game's active language in memory (`JA`, `EN`, `FR`, `IT`, `DE`, `ES`, `ZH-TW`, `ZH-CN`, `KO`).
@@ -44,10 +48,13 @@ It combines two independently toggleable features inside a single drop-in DLL wi
 - **Menu-Aware Auto-Hide**: automatically hides and ignores `LB` presses inside menus, map, battles, cutscenes, and the title screen (switching menu tabs with `LB` never toggles the overlay).
 - **100% GPU-Accelerated**: rendered via **DirectComposition + D3D11 + Direct2D 1.1** (zero GDI / CPU bitmap copies, zero idle overhead when hidden) with frame-synced adaptive smoothing and native `16:9` / `21:9` / `32:9` Ultrawide alignment.
 
-<img width="1197" height="943" alt="overlay-options" src="https://github.com/user-attachments/assets/98943680-2b43-4d18-b4e0-cb4a1247a45a" />
-<img width="416" height="381" alt="overlay-small" src="https://github.com/user-attachments/assets/1c646978-a052-447c-9d49-5812228c527b" />
-<img width="487" height="481" alt="overlay-full" src="https://github.com/user-attachments/assets/e55296d9-f19a-44fe-846d-d3ea83f327db" />
-<img width="1572" height="949" alt="overlay-mod" src="https://github.com/user-attachments/assets/e27d2eca-a80f-49eb-8839-fa94005269e2" />
+Mod settings :  
+<img width="1197" height="943" alt="overlay-options" src="https://github.com/user-attachments/assets/98943680-2b43-4d18-b4e0-cb4a1247a45a" />  
+Full overlay :  
+<img width="801" height="595" alt="overlay-full png" src="https://github.com/user-attachments/assets/682e801e-7481-4407-bbfd-dfd32e363a9f" />  
+Small overlay  
+<img width="857" height="402" alt="overlay-small png" src="https://github.com/user-attachments/assets/206bf466-87da-43cc-bd2e-d15ba34867ad" />  
+
 
 ---
 

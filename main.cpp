@@ -1454,34 +1454,95 @@ static bool SafeIsGameCharacterClass(void* cls, uint32_t fnGameChar) {
     return match;
 }
 
-static bool SafeCheckFieldEnemyActor(void* actor, int32_t* outFmsId, int32_t* outRuntimeSize, double* outX, double* outY, double* outZ) {
+static int       g_MonsterDiagLogCount = 0;
+
+static bool SafeCheckFieldEnemyActor(void* actor, int32_t* outFmsId, int32_t* outRuntimeSize, double* outX, double* outY, double* outZ, bool* outUsedFallback = nullptr) {
+    if (outUsedFallback) *outUsedFallback = false;
     __try {
         if (!actor) return false;
-        // AGameCharacter::_character_type (+0x730) == ECharacterType::FieldEnemy (2)
-        if (*reinterpret_cast<uint8_t*>((uint8_t*)actor + 0x730) != 2) return false;
-
-        int32_t fmsId = *reinterpret_cast<int32_t*>((uint8_t*)actor + 0x814);
+        // AGameCharacter::_character_type (+0x730) == ECharacterType::FieldEnemy (2),
+        // or Custom (0) with an active FieldMonsterPlacement (+0x820 == 1) and valid fmsId > 0
+        const uint8_t charType     = *reinterpret_cast<uint8_t*>((uint8_t*)actor + 0x730);
+        const int32_t fmsId        = *reinterpret_cast<int32_t*>((uint8_t*)actor + 0x814);
+        const uint8_t hasPlacement = *reinterpret_cast<uint8_t*>((uint8_t*)actor + 0x820);
+        const bool isFieldEnemy    = (charType == 2) || (charType == 0 && hasPlacement == 1 && fmsId > 0);
+        if (!isFieldEnemy) return false;
         if (fmsId < 0 || fmsId >= 0x334) return false;
 
-        int32_t rtSize = *reinterpret_cast<int32_t*>((uint8_t*)actor + 0x98C);
+        const int32_t rtSize = *reinterpret_cast<int32_t*>((uint8_t*)actor + 0x98C);
 
-        // Prefer _over_head_capsule (+0x890) for exact overhead position; fallback to RootComponent (+0x1B8) + 140cm
-        void* overHead = *reinterpret_cast<void**>((uint8_t*)actor + 0x890);
+        // Read RootComponent (+0x1B8) first as our ground-truth anchor, then validate _over_head_capsule (+0x890)
+        // against it so a zeroed/unattached/stale _over_head_capsule never pulls the card to (0,0,35) or off-map!
         void* rootComp = *reinterpret_cast<void**>((uint8_t*)actor + 0x1B8);
-        double wx = 0.0, wy = 0.0, wz = 0.0;
+        void* overHead = *reinterpret_cast<void**>((uint8_t*)actor + 0x890);
+        void* meshComp = *reinterpret_cast<void**>((uint8_t*)actor + 0x328);
+        void* capsComp = *reinterpret_cast<void**>((uint8_t*)actor + 0x338);
+
+        bool rootValid = false;
+        double rx = 0.0, ry = 0.0, rz = 0.0;
+        if (rootComp) {
+            rx = *reinterpret_cast<double*>((uint8_t*)rootComp + 0x200);
+            ry = *reinterpret_cast<double*>((uint8_t*)rootComp + 0x208);
+            rz = *reinterpret_cast<double*>((uint8_t*)rootComp + 0x210);
+            if (std::isfinite(rx) && std::isfinite(ry) && std::isfinite(rz) &&
+                (fabs(rx) >= 1.0 || fabs(ry) >= 1.0 || fabs(rz) >= 1.0)) {
+                rootValid = true;
+            }
+        }
+
+        double fallbackHeight = 140.0;
+        if (rootValid && rootComp == capsComp) {
+            const float halfH = *reinterpret_cast<float*>((uint8_t*)rootComp + 0x540);
+            if (std::isfinite(halfH) && halfH >= 20.0f && halfH <= 500.0f) {
+                fallbackHeight = static_cast<double>(halfH) + 55.0;
+            }
+        }
+
+        bool overHeadValid = false;
+        double ox = 0.0, oy = 0.0, oz = 0.0;
         if (overHead) {
-            wx = *reinterpret_cast<double*>((uint8_t*)overHead + 0x200);
-            wy = *reinterpret_cast<double*>((uint8_t*)overHead + 0x208);
-            wz = *reinterpret_cast<double*>((uint8_t*)overHead + 0x210) + 35.0;
-        } else if (rootComp) {
-            wx = *reinterpret_cast<double*>((uint8_t*)rootComp + 0x200);
-            wy = *reinterpret_cast<double*>((uint8_t*)rootComp + 0x208);
-            wz = *reinterpret_cast<double*>((uint8_t*)rootComp + 0x210) + 140.0;
+            ox = *reinterpret_cast<double*>((uint8_t*)overHead + 0x200);
+            oy = *reinterpret_cast<double*>((uint8_t*)overHead + 0x208);
+            oz = *reinterpret_cast<double*>((uint8_t*)overHead + 0x210);
+            if (std::isfinite(ox) && std::isfinite(oy) && std::isfinite(oz) &&
+                (fabs(ox) >= 1.0 || fabs(oy) >= 1.0 || fabs(oz) >= 1.0)) {
+                if (!rootValid) {
+                    overHeadValid = true;
+                } else {
+                    const double hdx = ox - rx;
+                    const double hdy = oy - ry;
+                    const double hDistSq = hdx * hdx + hdy * hdy;
+                    const double dz = oz - rz;
+                    if (hDistSq < 400.0 * 400.0 && dz >= -100.0 && dz <= 1200.0) {
+                        overHeadValid = true;
+                    }
+                }
+            }
+        }
+
+        double wx = 0.0, wy = 0.0, wz = 0.0;
+        if (overHeadValid) {
+            wx = ox;
+            wy = oy;
+            wz = oz + 35.0;
+        } else if (rootValid) {
+            wx = rx;
+            wy = ry;
+            wz = rz + fallbackHeight;
+            if (outUsedFallback && overHead != nullptr) *outUsedFallback = true;
+        } else if (meshComp) {
+            const double mx = *reinterpret_cast<double*>((uint8_t*)meshComp + 0x200);
+            const double my = *reinterpret_cast<double*>((uint8_t*)meshComp + 0x208);
+            const double mz = *reinterpret_cast<double*>((uint8_t*)meshComp + 0x210);
+            if (!std::isfinite(mx) || !std::isfinite(my) || !std::isfinite(mz)) return false;
+            if (fabs(mx) < 1.0 && fabs(my) < 1.0 && fabs(mz) < 1.0) return false;
+            wx = mx;
+            wy = my;
+            wz = mz + 140.0;
+            if (outUsedFallback) *outUsedFallback = true;
         } else {
             return false;
         }
-        if (!std::isfinite(wx) || !std::isfinite(wy) || !std::isfinite(wz)) return false;
-        if (fabs(wx) < 1.0 && fabs(wy) < 1.0 && fabs(wz) < 1.0) return false;
 
         *outFmsId       = fmsId;
         *outRuntimeSize = rtSize;
@@ -1540,10 +1601,14 @@ static bool SafeVerifyActorAlive(const CachedFieldMonsterActor& a) {
     }
 }
 
-static void ScanMonsterChunkSafe(FUObjectItem* chunk, int32_t baseIdx, int32_t count, uint32_t fnGameChar, std::vector<CachedFieldMonsterActor>& outList) {
-    void* lastRejectedCls = nullptr;
+// UE5 EObjectFlags to skip: RF_ClassDefaultObject (0x10) | RF_ArchetypeObject (0x20) |
+// RF_BeginDestroyed (0x8000) | RF_FinishDestroyed (0x10000).
+// IMPORTANT: NEVER include 0x40 (RF_Transient), which is set on dynamically spawned actors!
+static constexpr uint32_t kSkipObjectFlags = 0x00018030u;
+
+static void ScanMonsterSliceSafe(FUObjectItem* chunk, int32_t baseIdx, int32_t startI, int32_t endI, uint32_t fnGameChar, void*& lastRejectedCls, std::vector<CachedFieldMonsterActor>& outList) {
     __try {
-        for (int32_t i = 0; i < count; ++i) {
+        for (int32_t i = startI; i < endI; ++i) {
             const FUObjectItem& item = chunk[i];
             void* obj = item.Object;
             if (!obj || (item.Flags & 0x10200000)) continue;
@@ -1562,18 +1627,35 @@ static void ScanMonsterChunkSafe(FUObjectItem* chunk, int32_t baseIdx, int32_t c
                 continue;
             }
 
-            // Skip CDO / Archetype / BeginDestroyed objects
-            uint32_t objFlags = *reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(obj) + 0x08);
-            if (objFlags & 0x00000050u) continue;
+            // Skip CDO / Archetype / BeginDestroyed / FinishDestroyed (never skip RF_Transient 0x40!)
+            const uint32_t objFlags = *reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(obj) + 0x08);
+            if (objFlags & kSkipObjectFlags) continue;
 
-            // Fast inline check: _character_type (+0x730) == FieldEnemy (2) and valid FieldMonsterStatusId (+0x814)
-            if (*reinterpret_cast<uint8_t*>(reinterpret_cast<uint8_t*>(obj) + 0x730) != 2) continue;
-            int32_t fmsId = *reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(obj) + 0x814);
+            // Fast inline check: FieldEnemy (2), or Custom (0) with active FieldMonsterPlacement (+0x820 == 1)
+            const uint8_t charType     = *reinterpret_cast<uint8_t*>(reinterpret_cast<uint8_t*>(obj) + 0x730);
+            const int32_t fmsId        = *reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(obj) + 0x814);
+            const uint8_t hasPlacement = *reinterpret_cast<uint8_t*>(reinterpret_cast<uint8_t*>(obj) + 0x820);
+            const bool isFieldEnemy    = (charType == 2) || (charType == 0 && hasPlacement == 1 && fmsId > 0);
+            if (!isFieldEnemy) continue;
             if (fmsId < 0 || fmsId >= 0x334) continue;
+
+            if ((objFlags & 0x00000040u) != 0 && g_MonsterDiagLogCount < 6) {
+                ++g_MonsterDiagLogCount;
+                LogMsg("Overlay Diag: rescued RF_Transient field monster (fmsId=%d charType=%u flags=0x%X)", fmsId, (unsigned)charType, objFlags);
+            }
 
             outList.push_back({ obj, baseIdx + i, item.SerialNumber });
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+
+static void ScanMonsterChunkSafe(FUObjectItem* chunk, int32_t baseIdx, int32_t count, uint32_t fnGameChar, std::vector<CachedFieldMonsterActor>& outList) {
+    void* lastRejectedCls = nullptr;
+    // Sub-batch by 256 objects per SEH frame so a single invalid UObject can never abort the rest of a 65,536-object chunk
+    for (int32_t startI = 0; startI < count; startI += 256) {
+        const int32_t endI = (std::min)(startI + 256, count);
+        ScanMonsterSliceSafe(chunk, baseIdx, startI, endI, fnGameChar, lastRejectedCls, outList);
+    }
 }
 
 static void RefreshCachedFieldMonstersSafe() {
@@ -1633,14 +1715,13 @@ static bool SafeVerifyWidgetAlive(const CachedWidgetRef& w) {
     }
 }
 
-static void ScanFieldUiChunkSafe(
-    FUObjectItem* chunk, int32_t baseIdx, int32_t count,
+static void ScanFieldUiSliceSafe(
+    FUObjectItem* chunk, int32_t baseIdx, int32_t startI, int32_t endI,
     uint32_t cmpFieldHud, const uint32_t* cmpBlock, int numBlocking,
-    CachedWidgetRef& outHud, std::vector<CachedWidgetRef>& outBlocking)
+    void*& lastMissCls, CachedWidgetRef& outHud, std::vector<CachedWidgetRef>& outBlocking)
 {
-    void* lastMissCls = nullptr;
     __try {
-        for (int32_t i = 0; i < count; ++i) {
+        for (int32_t i = startI; i < endI; ++i) {
             const FUObjectItem& item = chunk[i];
             void* obj = item.Object;
             if (!obj || (item.Flags & 0x10200000)) continue;
@@ -1650,7 +1731,7 @@ static void ScanFieldUiChunkSafe(
 
             if (cmpFieldHud != 0 && cmp == cmpFieldHud) {
                 uint32_t objFlags = *reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(obj) + 0x08);
-                if ((objFlags & 0x00000050u) == 0) {
+                if ((objFlags & kSkipObjectFlags) == 0) {
                     if (!outHud.ptr || (SafeIsWidgetInViewport(obj) && SafeIsWidgetVisible(obj))) {
                         outHud = { obj, baseIdx + i, item.SerialNumber };
                     }
@@ -1663,7 +1744,7 @@ static void ScanFieldUiChunkSafe(
                 if (cmpBlock[b] != 0 && cmp == cmpBlock[b]) {
                     matchedBlock = true;
                     uint32_t objFlags = *reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(obj) + 0x08);
-                    if ((objFlags & 0x00000050u) == 0) {
+                    if ((objFlags & kSkipObjectFlags) == 0) {
                         outBlocking.push_back({ obj, baseIdx + i, item.SerialNumber });
                     }
                     break;
@@ -1672,6 +1753,18 @@ static void ScanFieldUiChunkSafe(
             if (!matchedBlock) lastMissCls = cls;
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+
+static void ScanFieldUiChunkSafe(
+    FUObjectItem* chunk, int32_t baseIdx, int32_t count,
+    uint32_t cmpFieldHud, const uint32_t* cmpBlock, int numBlocking,
+    CachedWidgetRef& outHud, std::vector<CachedWidgetRef>& outBlocking)
+{
+    void* lastMissCls = nullptr;
+    for (int32_t startI = 0; startI < count; startI += 256) {
+        const int32_t endI = (std::min)(startI + 256, count);
+        ScanFieldUiSliceSafe(chunk, baseIdx, startI, endI, cmpFieldHud, cmpBlock, numBlocking, lastMissCls, outHud, outBlocking);
+    }
 }
 
 static void RefreshFieldUiWidgetsSafe() {
@@ -1811,11 +1904,17 @@ static void TickMonsterOverlayOnGameThread(const OverlayCamera& cam) {
 
         int32_t fmsId = 0, rtSize = 0;
         double wx = 0, wy = 0, wz = 0;
-        if (!SafeCheckFieldEnemyActor(ca.actor, &fmsId, &rtSize, &wx, &wy, &wz)) continue;
+        bool usedFallback = false;
+        if (!SafeCheckFieldEnemyActor(ca.actor, &fmsId, &rtSize, &wx, &wy, &wz, &usedFallback)) continue;
 
         int32_t kindId = 0, level = 1, ovrSize = 0;
         uint8_t hasOvrSize = 0;
         if (!SafeReadFmsEntry(fmsId, &kindId, &level, &ovrSize, &hasOvrSize)) continue;
+
+        if (usedFallback && g_MonsterDiagLogCount < 6) {
+            ++g_MonsterDiagLogCount;
+            LogMsg("Overlay Diag: used RootComponent fallback for invalid _over_head_capsule (fmsId=%d kind=%d)", fmsId, kindId);
+        }
 
         const CachedSpeciesMeta* meta = GetOrCacheSpeciesMeta(kindId, lang);
         if (!meta) continue;
@@ -3049,7 +3148,7 @@ static DWORD WINAPI ModWorkerThread(LPVOID) {
     // Open log file with read-sharing so it can be inspected while the game runs
     g_LogFile = _wfsopen(g_LogPath, L"w", _SH_DENYWR);
     LogMsg("============================================================");
-    LogMsg("DQM4 Flat World & Monster Overlay v3.4.0 starting...");
+    LogMsg("DQM4 Flat World & Monster Overlay v3.4.1 starting...");
 
     LoadConfig();
     if (!g_Cfg.Enabled) {

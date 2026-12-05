@@ -766,7 +766,7 @@ static DWORD WINAPI GuiThreadProc(LPVOID) {
     int y = 40;
 
     g_Hwnd = CreateWindowExW(exStyle, wc.lpszClassName,
-        L"DQM4 Flat World & Monster Overlay v3.4", style, x, y, w, h,
+        L"DQM4 Flat World & Monster Overlay v3.4.1", style, x, y, w, h,
         nullptr, nullptr, wc.hInstance, nullptr);
 
     MSG msg;

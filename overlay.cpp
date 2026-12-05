@@ -236,7 +236,7 @@ static bool ProjectWorldToScreen(
     outX = static_cast<float>(viewW * 0.5 + (yCam / xCam) * focal);
     outY = static_cast<float>(viewH * 0.5 - (zCam / xCam) * focal);
 
-    return (outX > -160.0f && outX < viewW + 160.0f && outY > -100.0f && outY < viewH + 100.0f);
+    return (outX > -180.0f && outX < viewW + 180.0f && outY > -280.0f && outY < viewH + 140.0f);
 }
 
 static const wchar_t* GetRankLetter(int32_t rank) {
@@ -715,11 +715,11 @@ static DWORD WINAPI OverlayThreadProc(LPVOID) {
             cards.push_back(std::move(pc));
         }
 
-        // Sort closest first to pick top 18 nearest, then sort farthest-to-closest for painter's order
+        // Sort closest first to pick top 24 nearest, then sort farthest-to-closest for painter's order
         std::sort(cards.begin(), cards.end(), [](const ProjectedCard& a, const ProjectedCard& b) {
             return a.distCm < b.distCm;
         });
-        if (cards.size() > 18) cards.resize(18);
+        if (cards.size() > 24) cards.resize(24);
 
         // Compute card sizes using active game language + official game UIText labels
         const int32_t curLang = g_OverlayLang.load(std::memory_order_relaxed);

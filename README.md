@@ -26,6 +26,10 @@ It combines two independently toggleable features inside a single drop-in DLL wi
   - Scales monster spawn distance **live without restarting the game** (without touching `DT_FieldMap` or breaking teleport/healing roots).
 - **Monster Marathon DLC Safe**: automatically restores vanilla curvature & culling while a *Monster Marathon* race is active, then re-applies your settings afterward.
 
+<img width="3440" height="1440" alt="flatworld-vanilla" src="https://github.com/user-attachments/assets/02bebe7a-3b04-439e-828a-b52ac8377d36" />
+<img width="1211" height="1029" alt="flatworld-options" src="https://github.com/user-attachments/assets/8bd92365-a0b3-48c3-a16a-98f609764793" />
+<img width="3440" height="1440" alt="flatworld-modded" src="https://github.com/user-attachments/assets/c703cfdc-231b-4c83-bc5b-171113c5692e" />
+
 ### Tab 2 — Field Monster Info Overlay
 - **Controls**: press **`LB` (Run 2)** on controller or **`Left Alt`** on keyboard while exploring a map.
 - **3 Trigger Modes**: `Hold LB / Alt` (default), `Toggle LB / Alt`, or `Always Visible`.
@@ -40,6 +44,11 @@ It combines two independently toggleable features inside a single drop-in DLL wi
 - **Menu-Aware Auto-Hide**: automatically hides and ignores `LB` presses inside menus, map, battles, cutscenes, and the title screen (switching menu tabs with `LB` never toggles the overlay).
 - **100% GPU-Accelerated**: rendered via **DirectComposition + D3D11 + Direct2D 1.1** (zero GDI / CPU bitmap copies, zero idle overhead when hidden) with frame-synced adaptive smoothing and native `16:9` / `21:9` / `32:9` Ultrawide alignment.
 
+<img width="1197" height="943" alt="overlay-options" src="https://github.com/user-attachments/assets/98943680-2b43-4d18-b4e0-cb4a1247a45a" />
+<img width="416" height="381" alt="overlay-small" src="https://github.com/user-attachments/assets/1c646978-a052-447c-9d49-5812228c527b" />
+<img width="487" height="481" alt="overlay-full" src="https://github.com/user-attachments/assets/e55296d9-f19a-44fe-846d-d3ea83f327db" />
+<img width="1572" height="949" alt="overlay-mod" src="https://github.com/user-attachments/assets/e27d2eca-a80f-49eb-8839-fa94005269e2" />
+
 ---
 
 ## Installation (Players)
@@ -49,7 +58,6 @@ It combines two independently toggleable features inside a single drop-in DLL wi
    ```text
    <Steam>\steamapps\common\DRAGON QUEST MONSTERS ４\DragonQuestMonsters4\Binaries\Win64\
    ```
-   *(Note: the Steam folder uses a full-width Unicode `４` character.)*
 3. Copy `winhttp.dll` into that folder.
    - `DQM4FlatWorld.ini` is optional: the mod runs out of the box with its built-in defaults and creates `DQM4FlatWorld.ini` automatically when you click **Save** in the `F9` menu.
 4. Launch the game in **Borderless Windowed** or **Windowed** mode *(required for the transparent Monster Overlay; Flat World graphics tweaks work in any display mode)*.

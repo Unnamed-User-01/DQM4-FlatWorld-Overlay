@@ -38,7 +38,7 @@ Default mod settings :
 - **3 Trigger Modes**: `Hold LB / Alt` (default), `Toggle LB / Alt`, or `Always Visible`.
 - **Overhead Info Cards**:
   - **Level & Monster Name**
-  - **Size Badge** (`S`/`L`, or `P`/`G` in French/Italian/Spanish)
+  - **Size Badge** (`S`/`L`, `P`/`G` in FR/IT/ES, `K`/`G` in DE — matching the game's localized icon)
   - **Family Icon + Family Name** & **Official Rank (`G`–`X`)**
   - **Owned Copy Counter**: language-independent box icon + `×N` badge showing how many copies you currently own across Main Party, Reserve, and Monster Paddock
   - **Monsterpedia Status**: `★ New` (orange), `● Seen` (blue), or `✓ Recruited` (green)

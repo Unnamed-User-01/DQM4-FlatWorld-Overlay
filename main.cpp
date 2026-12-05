@@ -3161,7 +3161,7 @@ static DWORD WINAPI ModWorkerThread(LPVOID) {
     // Open log file with read-sharing so it can be inspected while the game runs
     g_LogFile = _wfsopen(g_LogPath, L"w", _SH_DENYWR);
     LogMsg("============================================================");
-    LogMsg("DQM4 Flat World & Monster Overlay v3.5.0 starting...");
+    LogMsg("DQM4 Flat World & Monster Overlay v3.5.1 starting...");
 
     LoadConfig();
     if (!g_Cfg.Enabled) {

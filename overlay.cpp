@@ -77,7 +77,7 @@ static const OverlayLocalizedStrings& GetOverlayStrings(int32_t langId) {
         // 3: IT-IT
         { L"Lv.", L"Rango", L"P", L"G", L"\u2713 Reclutato", L"\u25CF Visto", L"\u2605 Nuovo", L"Comune", L"Raro", L": ", L"Mostro", L"Sconosciuto" },
         // 4: DE-DE
-        { L"Lv.", L"Rang", L"S", L"L", L"\u2713 Rekrutiert", L"\u25CF Gesehen", L"\u2605 Neu", L"Normal", L"Selten", L": ", L"Monster", L"Unbekannt" },
+        { L"Lv.", L"Rang", L"K", L"G", L"\u2713 Rekrutiert", L"\u25CF Gesehen", L"\u2605 Neu", L"Normal", L"Selten", L": ", L"Monster", L"Unbekannt" },
         // 5: ES-ES
         { L"Nv.", L"Rango", L"P", L"G", L"\u2713 Reclutado", L"\u25CF Visto", L"\u2605 Nuevo", L"Com\u00FAn", L"Raro", L": ", L"Monstruo", L"Desconocido" },
         // 6: ZH-TW

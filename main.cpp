@@ -361,6 +361,7 @@ using FnViewportSubsysHasWidget   = uint8_t(__fastcall*)(void* subsys, void* use
 using FnTextToString              = const FString*(__fastcall*)(const void* ftextPtr);
 using FnGetMonsterLibrary         = void*(__fastcall*)();
 using FnIsMonsterLibraryFlag      = uint8_t(__fastcall*)(void* lib, int32_t monsterKindId);
+using FnGetOwnedMonsterCount      = int32_t(__fastcall*)(void* allMonsters, int32_t monsterKindId);
 using FnGetLanguage               = int32_t(__fastcall*)();
 
 static FnSetScalarParameterValue  g_OrigSetScalar = nullptr;
@@ -390,6 +391,8 @@ static FnTextToString             g_TextToString = nullptr;
 static FnGetMonsterLibrary        g_GetMonsterLibrary = nullptr;
 static FnIsMonsterLibraryFlag     g_IsMonsterSeen = nullptr;
 static FnIsMonsterLibraryFlag     g_IsMonsterRecruited = nullptr;
+static FnGetOwnedMonsterCount     g_GetOwnedMonsterCount = nullptr;
+static size_t                     g_LibToAllMonstersOffset = 0;
 static FnGetLanguage              g_GetLanguage = nullptr;
 
 static void**    g_ConsoleManagerPtr      = nullptr; // IConsoleManager**
@@ -1284,6 +1287,7 @@ struct CachedFieldMonsterActor {
 struct CachedLibraryStatus {
     bool      seen = false;
     bool      recruited = false;
+    int32_t   ownedCount = 0;
     ULONGLONG lastTick = 0;
 };
 
@@ -1569,15 +1573,21 @@ static bool SafeReadFmsEntry(int32_t fmsId, int32_t* outKindId, int32_t* outLeve
     }
 }
 
-static bool SafeQueryMonsterLibrary(int32_t kindId, bool* outSeen, bool* outRecruited) {
+static bool SafeQueryMonsterLibrary(int32_t kindId, bool* outSeen, bool* outRecruited, int32_t* outOwnedCount) {
     *outSeen = false;
     *outRecruited = false;
+    *outOwnedCount = 0;
     if (!g_GetMonsterLibrary || !g_IsMonsterSeen || !g_IsMonsterRecruited) return false;
     __try {
         void* lib = g_GetMonsterLibrary();
-        if (!lib) return false;
+        if (!lib || reinterpret_cast<uintptr_t>(lib) < 0x10000ULL) return false;
         *outRecruited = (g_IsMonsterRecruited(lib, kindId) != 0);
         *outSeen      = *outRecruited || (g_IsMonsterSeen(lib, kindId) != 0);
+        if (g_GetOwnedMonsterCount && g_LibToAllMonstersOffset > 0) {
+            void* allMonsters = reinterpret_cast<uint8_t*>(lib) - g_LibToAllMonstersOffset;
+            const int32_t cnt = g_GetOwnedMonsterCount(allMonsters, kindId);
+            if (cnt >= 0 && cnt <= 1000) *outOwnedCount = cnt;
+        }
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
@@ -1925,9 +1935,11 @@ static void TickMonsterOverlayOnGameThread(const OverlayCamera& cam) {
         auto& libEntry = g_LibraryCache[kindId];
         if (libEntry.lastTick == 0 || (now - libEntry.lastTick) >= 250) {
             bool s = false, r = false;
-            if (SafeQueryMonsterLibrary(kindId, &s, &r)) {
+            int32_t owned = 0;
+            if (SafeQueryMonsterLibrary(kindId, &s, &r, &owned)) {
                 libEntry.seen = s;
                 libEntry.recruited = r;
+                libEntry.ownedCount = owned;
             }
             libEntry.lastTick = now;
         }
@@ -1944,6 +1956,7 @@ static void TickMonsterOverlayOnGameThread(const OverlayCamera& cam) {
         info.rank        = meta->rank;
         info.seen        = libEntry.seen;
         info.recruited   = libEntry.recruited;
+        info.ownedCount  = libEntry.ownedCount;
         info.name        = meta->name;
         info.lineageName = meta->lineageName;
         info.normalDrop  = meta->normalDrop;
@@ -1964,9 +1977,9 @@ static void TickMonsterOverlayOnGameThread(const OverlayCamera& cam) {
         LogMsg("Overlay Language=%d | Lineages: %s", lang, famList.c_str());
         for (size_t i = 0; i < (std::min)(out.size(), (size_t)3); ++i) {
             const auto& m = out[i];
-            LogMsg("Overlay Sample Monster[%zu]: kind=%d '%s' Lv.%d size=%d lineage=%d('%s') rank=%d seen=%d recruited=%d drop='%s' rare='%s'",
+            LogMsg("Overlay Sample Monster[%zu]: kind=%d '%s' Lv.%d size=%d lineage=%d('%s') rank=%d seen=%d recruited=%d owned=%d drop='%s' rare='%s'",
                 i, m.kindId, WStringToUtf8(m.name).c_str(), m.level, m.size, m.lineage,
-                WStringToUtf8(m.lineageName).c_str(), m.rank, m.seen ? 1 : 0, m.recruited ? 1 : 0,
+                WStringToUtf8(m.lineageName).c_str(), m.rank, m.seen ? 1 : 0, m.recruited ? 1 : 0, m.ownedCount,
                 WStringToUtf8(m.normalDrop).c_str(), WStringToUtf8(m.rareDrop).c_str());
         }
     }
@@ -3148,7 +3161,7 @@ static DWORD WINAPI ModWorkerThread(LPVOID) {
     // Open log file with read-sharing so it can be inspected while the game runs
     g_LogFile = _wfsopen(g_LogPath, L"w", _SH_DENYWR);
     LogMsg("============================================================");
-    LogMsg("DQM4 Flat World & Monster Overlay v3.4.1 starting...");
+    LogMsg("DQM4 Flat World & Monster Overlay v3.5.0 starting...");
 
     LoadConfig();
     if (!g_Cfg.Enabled) {
@@ -3356,6 +3369,12 @@ static DWORD WINAPI ModWorkerThread(LPVOID) {
         0x48, 0x8D, 0x05, -1, -1, -1, -1, 0x48, 0x89, 0x44, 0x24, 0x20,
         0x4C, 0x8D, 0x0D, -1, -1, -1, -1, 0xBA, 0x20, 0x00, 0x00, 0x00, 0x44, 0x8D, 0x42, 0x33
     };
+    // AllMonsters::GetOwnedMonsterCountByKindId (exe+0x588F950): counts copies across Main Party + Reserve + Paddock
+    const int16_t patGetOwnedMonsterCount[] = {
+        0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x6C, 0x24, 0x18, 0x56, 0x48, 0x83, 0xEC, 0x20,
+        0x48, 0x8B, 0x19, 0x8B, 0xEA, 0x48, 0x8B, 0xF1, 0x48, 0x8B, 0x1B, 0x80, 0x7B, 0x19, 0x00, 0x75, 0x65,
+        0x48, 0x8B, 0x4B, 0x28, 0x48, 0x85, 0xC9, 0x74, 0x0A, 0x48, 0x8B, 0x01, 0xFF, 0x50, 0x08, 0x3B, 0xC5, 0x74, 0x64
+    };
 
     // Wait briefly if executable code is still being initialized
     uint8_t* addrSetScalar = nullptr;
@@ -3402,6 +3421,7 @@ static DWORD WINAPI ModWorkerThread(LPVOID) {
     uint8_t* addrPosAccNameRef   = PatternScan(codeSec, patPosAccNameRef,      _countof(patPosAccNameRef));
     uint8_t* addrUiLibRef        = PatternScan(codeSec, patUiLibRef,           _countof(patUiLibRef));
     uint8_t* addrUiCommonRef     = PatternScan(codeSec, patUiCommonRef,        _countof(patUiCommonRef));
+    uint8_t* addrGetOwnedCount   = PatternScan(codeSec, patGetOwnedMonsterCount, _countof(patGetOwnedMonsterCount));
 
     if (!addrPrimCached && addrPrimSetCull && addrPrimSetCull[0x3D] == 0xE8) {
         addrPrimCached = ResolveRel32(addrPrimSetCull + 0x3D + 5, *(int32_t*)(addrPrimSetCull + 0x3D + 1));
@@ -3432,6 +3452,11 @@ static DWORD WINAPI ModWorkerThread(LPVOID) {
     g_GetMonsterLibrary     = reinterpret_cast<FnGetMonsterLibrary>(addrGetMonsterLib);
     g_IsMonsterRecruited    = reinterpret_cast<FnIsMonsterLibraryFlag>(addrIsRecruited);
     g_IsMonsterSeen         = reinterpret_cast<FnIsMonsterLibraryFlag>(addrIsSeen);
+    g_GetOwnedMonsterCount  = reinterpret_cast<FnGetOwnedMonsterCount>(addrGetOwnedCount);
+    if (addrGetMonsterLib && addrGetMonsterLib[0x0D] == 0x48 && addrGetMonsterLib[0x0E] == 0x05) {
+        const int32_t libOff = *reinterpret_cast<const int32_t*>(addrGetMonsterLib + 0x0F);
+        if (libOff > 0 && libOff < 0x10000) g_LibToAllMonstersOffset = static_cast<size_t>(libOff);
+    }
     g_GetLanguage           = reinterpret_cast<FnGetLanguage>(addrGetLanguage);
 
     if (addrDtFmsRef)       g_DtFieldMonsterStatus  = reinterpret_cast<void**>(ResolveRel32(addrDtFmsRef + 9 + 7,      *(int32_t*)(addrDtFmsRef + 9 + 3)));
@@ -3486,8 +3511,9 @@ static DWORD WINAPI ModWorkerThread(LPVOID) {
     LogMsg("Resolved Landscape::SetForcedLOD:  exe+0x%llX", rva(addrLandSetForced));
     LogMsg("Resolved Widget::IsVisible:        exe+0x%llX (Viewport: 0x%llX / 0x%llX)",
         rva(addrWidgetIsVisible), rva((void*)g_ViewportSubsysGet), rva((void*)g_ViewportSubsysHasWidget));
-    LogMsg("Resolved Overlay APIs:             FText=0x%llX Lib=0x%llX Seen=0x%llX Rec=0x%llX Lang=0x%llX",
-        rva(addrTextToString), rva(addrGetMonsterLib), rva(addrIsSeen), rva(addrIsRecruited), rva(addrGetLanguage));
+    LogMsg("Resolved Overlay APIs:             FText=0x%llX Lib=0x%llX Seen=0x%llX Rec=0x%llX Owned=0x%llX(off=0x%zX) Lang=0x%llX",
+        rva(addrTextToString), rva(addrGetMonsterLib), rva(addrIsSeen), rva(addrIsRecruited),
+        rva(addrGetOwnedCount), g_LibToAllMonstersOffset, rva(addrGetLanguage));
     LogMsg("Resolved Overlay Tables:           FMS=0x%llX MK=0x%llX POS(Name=0x%llX Lin=0x%llX Item=0x%llX Acc=0x%llX) UI(Lib=0x%llX Com=0x%llX)",
         rva(g_DtFieldMonsterStatus), rva(g_DtMonsterKind), rva(g_PosMonsterKindName),
         rva(g_PosMonsterLineageName), rva(g_PosItemName), rva(g_PosAccessoryName),

@@ -22,6 +22,7 @@ struct OverlayMonsterInfo {
     int32_t rank = 0;       // 0..8 (G, F, E, D, C, B, A, S, X)
     bool    seen = false;
     bool    recruited = false;
+    int32_t ownedCount = 0; // Currently owned copies across Main Party + Reserve + Monster Paddock
     std::wstring name;
     std::wstring lineageName;
     std::wstring normalDrop;

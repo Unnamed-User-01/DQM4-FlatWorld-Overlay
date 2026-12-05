@@ -340,6 +340,56 @@ static void DrawFamilyIcon(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* brush, f
     }
 }
 
+// Language-independent owned-copy counter pill: [storage box icon + "×N"]
+// Counts all currently owned copies across Main Party + Reserve + Monster Paddock.
+static void DrawOwnedCountPill(
+    ID2D1RenderTarget* rt, ID2D1SolidColorBrush* brush, IDWriteTextFormat* fmtBadge,
+    float x, float y, float w, float h, float sc,
+    int32_t ownedCount, const std::wstring& cntTxt)
+{
+    const bool hasAny = (ownedCount > 0);
+    const D2D1_COLOR_F bgCol = hasAny
+        ? D2D1::ColorF(0.12f, 0.34f, 0.30f, 0.94f)
+        : D2D1::ColorF(0.16f, 0.18f, 0.24f, 0.88f);
+    const D2D1_COLOR_F bdCol = hasAny
+        ? D2D1::ColorF(0.32f, 0.82f, 0.66f, 0.78f)
+        : D2D1::ColorF(0.45f, 0.50f, 0.60f, 0.45f);
+    const D2D1_COLOR_F fgCol = hasAny
+        ? D2D1::ColorF(0.95f, 1.00f, 0.98f, 1.00f)
+        : D2D1::ColorF(0.68f, 0.72f, 0.80f, 0.92f);
+
+    D2D1_ROUNDED_RECT pill{ D2D1::RectF(x, y, x + w, y + h), 4.0f * sc, 4.0f * sc };
+    brush->SetColor(bgCol);
+    rt->FillRoundedRectangle(pill, brush);
+    brush->SetColor(bdCol);
+    rt->DrawRoundedRectangle(pill, brush, 0.9f * sc);
+
+    // Crisp storage chest / monster-box vector icon on the left side of the pill
+    const float boxSz = 10.0f * sc;
+    const float bx    = x + 4.5f * sc;
+    const float by    = y + (h - boxSz) * 0.5f;
+    const float lidH  = boxSz * 0.28f;
+    const float bodyT = by + lidH + boxSz * 0.09f;
+    brush->SetColor(fgCol);
+    rt->FillRoundedRectangle(D2D1::RoundedRect(
+        D2D1::RectF(bx, by + boxSz * 0.04f, bx + boxSz, by + boxSz * 0.04f + lidH),
+        boxSz * 0.12f, boxSz * 0.12f), brush);
+    rt->FillRoundedRectangle(D2D1::RoundedRect(
+        D2D1::RectF(bx + boxSz * 0.07f, bodyT, bx + boxSz * 0.93f, by + boxSz * 0.96f),
+        boxSz * 0.12f, boxSz * 0.12f), brush);
+    // Center clasp notch
+    const float bcx = bx + boxSz * 0.50f;
+    brush->SetColor(bgCol);
+    rt->FillRoundedRectangle(D2D1::RoundedRect(
+        D2D1::RectF(bcx - boxSz * 0.16f, bodyT + boxSz * 0.12f, bcx + boxSz * 0.16f, bodyT + boxSz * 0.29f),
+        boxSz * 0.06f, boxSz * 0.06f), brush);
+
+    // Count text ("×0", "×1", "×3", ...)
+    brush->SetColor(fgCol);
+    rt->DrawText(cntTxt.c_str(), (UINT32)cntTxt.size(), fmtBadge,
+        D2D1::RectF(bx + boxSz + 2.0f * sc, y, x + w - 3.0f * sc, y + h), brush);
+}
+
 struct ProjectedCard {
     OverlayMonsterInfo info;
     float sx = 0.0f;
@@ -748,10 +798,14 @@ static DWORD WINAPI OverlayThreadProc(LPVOID) {
             const float sizeW  = 18.0f * sc;
             const float rankW  = 20.0f * sc;
             const float iconSz = 16.0f * sc;
+            wchar_t ownBuf[16];
+            swprintf_s(ownBuf, L"\u00D7%d", c.info.ownedCount > 0 ? c.info.ownedCount : 0);
+            const std::wstring ownTxt(ownBuf);
+            const float ownW = 4.5f * sc + 10.0f * sc + 2.0f * sc + MeasureTextW(dwFactory, fmtBadge, L'B', ownTxt) + 5.0f * sc;
 
             if (compact) {
                 const float statusDotW = 16.0f * sc;
-                c.w = padX * 2.0f + iconSz + gap + titleW + gap + sizeW + gap + rankW + gap + statusDotW;
+                c.w = padX * 2.0f + iconSz + gap + titleW + gap + sizeW + gap + rankW + gap + ownW + gap + statusDotW;
                 c.h = 26.0f * sc;
             } else {
                 const wchar_t* stTxt = c.info.recruited ? loc.recruited : (c.info.seen ? loc.seen : loc.unseen);
@@ -759,7 +813,7 @@ static DWORD WINAPI OverlayThreadProc(LPVOID) {
                 float row1W = titleW + gap + sizeW + gap * 1.4f + stW;
 
                 std::wstring famTxt = c.info.lineageName.empty() ? loc.unknownFamily : c.info.lineageName;
-                float row2W = iconSz + gap + MeasureTextW(dwFactory, fmtSub, L'S', famTxt) + gap * 2.2f + rankLblW + 4.0f * sc + rankW + 4.0f * sc;
+                float row2W = iconSz + gap + MeasureTextW(dwFactory, fmtSub, L'S', famTxt) + gap * 1.8f + ownW + gap * 1.6f + rankLblW + 4.0f * sc + rankW + 4.0f * sc;
 
                 float row3W = 0.0f;
                 bool hasLootRow = showLoot && c.info.recruited && (!c.info.normalDrop.empty() || !c.info.rareDrop.empty());
@@ -882,6 +936,10 @@ static DWORD WINAPI OverlayThreadProc(LPVOID) {
             const float rankW  = 20.0f * sc;
             const float iconSz = 16.0f * sc;
             const wchar_t* szTxt = (c.info.size == 1) ? loc.sizeLarge : loc.sizeSmall;
+            wchar_t ownBuf[16];
+            swprintf_s(ownBuf, L"\u00D7%d", c.info.ownedCount > 0 ? c.info.ownedCount : 0);
+            const std::wstring ownTxt(ownBuf);
+            const float ownW = 4.5f * sc + 10.0f * sc + 2.0f * sc + MeasureTextW(dwFactory, fmtBadge, L'B', ownTxt) + 5.0f * sc;
 
             if (compact) {
                 float cx = x + padX;
@@ -910,6 +968,10 @@ static DWORD WINAPI OverlayThreadProc(LPVOID) {
                 const wchar_t* rkTxt = GetRankLetter(c.info.rank);
                 rt->DrawText(rkTxt, (UINT32)wcslen(rkTxt), fmtBadge, rkPill.rect, brush);
                 cx += rankW + gap;
+
+                // Owned count pill ([box] ×N)
+                DrawOwnedCountPill(rt, brush, fmtBadge, cx, midY, ownW, sizeH, sc, c.info.ownedCount, ownTxt);
+                cx += ownW + gap;
 
                 // Status glyph
                 const wchar_t* stGlyph = c.info.recruited ? L"\u2713" : (c.info.seen ? L"\u25CF" : L"\u2605");
@@ -942,7 +1004,7 @@ static DWORD WINAPI OverlayThreadProc(LPVOID) {
                 brush->SetColor(D2D1::ColorF(1, 1, 1, 1));
                 rt->DrawText(stTxt, (UINT32)wcslen(stTxt), fmtBadge, stPill.rect, brush);
 
-                // Row 2: [Family Icon] FamilyName   Rank [G..X]
+                // Row 2: [Family Icon] FamilyName   [box ×N]   Rank [G..X]
                 ry += 20.0f * sc;
                 cx = x + padX;
                 DrawFamilyIcon(rt, brush, cx, ry, iconSz, c.info.lineage);
@@ -950,11 +1012,14 @@ static DWORD WINAPI OverlayThreadProc(LPVOID) {
 
                 const float rkPillLeft = x + c.w - padX - rankW;
                 const float rkLblLeft  = rkPillLeft - 4.0f * sc - rankLblW;
+                const float ownLeft    = rkLblLeft - gap * 1.6f - ownW;
 
                 std::wstring famTxt = c.info.lineageName.empty() ? loc.unknownFamily : c.info.lineageName;
                 brush->SetColor(D2D1::ColorF(0.84f, 0.87f, 0.93f, 1.0f));
                 rt->DrawText(famTxt.c_str(), (UINT32)famTxt.size(), fmtSub,
-                    D2D1::RectF(cx, ry - 0.5f * sc, rkLblLeft - gap, ry + 18.0f * sc), brush);
+                    D2D1::RectF(cx, ry - 0.5f * sc, ownLeft - gap, ry + 18.0f * sc), brush);
+
+                DrawOwnedCountPill(rt, brush, fmtBadge, ownLeft, ry, ownW, sizeH, sc, c.info.ownedCount, ownTxt);
 
                 brush->SetColor(D2D1::ColorF(0.70f, 0.74f, 0.82f, 1.0f));
                 rt->DrawText(rankLabel.c_str(), (UINT32)rankLabel.size(), fmtSub,

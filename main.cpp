@@ -153,6 +153,7 @@ static std::atomic<float> g_SpawnDistScaleFast{ 4.0f };
 static std::atomic<bool>  g_OverlayEnabledFast{ true };
 static std::atomic<bool>  g_CurrentMapHasCurve{ false };
 static std::atomic<bool>  g_InMonsterMarathon{ false };
+static std::atomic<bool>  g_EdgeFixFast{ false };
 
 static void SyncFastVisualFlagsLocked() {
     const bool active = g_ModActive && g_Cfg.Enabled;
@@ -163,6 +164,10 @@ static void SyncFastVisualFlagsLocked() {
     const float spawnScale = !active ? 1.0f : (g_Cfg.InfiniteDrawDistance ? 10.0f : (g_Cfg.DrawDistanceScale < 1.0f ? 1.0f : g_Cfg.DrawDistanceScale));
     g_SpawnDistScaleFast.store(spawnScale, std::memory_order_relaxed);
     g_OverlayEnabledFast.store(g_Cfg.OverlayEnabled, std::memory_order_relaxed);
+    const bool edgeFix = active && !g_InMonsterMarathon.load(std::memory_order_relaxed) &&
+        g_CurrentMapHasCurve.load(std::memory_order_relaxed) &&
+        g_Cfg.CurveEdgeFix && (g_Cfg.CurveScale < 0.999f);
+    g_EdgeFixFast.store(edgeFix, std::memory_order_relaxed);
 }
 
 static bool HasIniKey(const wchar_t* section, const wchar_t* key) {
@@ -355,6 +360,7 @@ using FnSpawnerCheck              = uint8_t(__fastcall*)(void* ctrl, float arg2,
 using FnMidSetScalar              = void(__fastcall*)(void* mid, uint64_t paramName, float value);
 using FnLandscapeSetForcedLOD     = void(__fastcall*)(void* landComp, int32_t inForcedLod);
 using FnGetCameraView             = void(__fastcall*)(void* camComp, float deltaTime, void* desiredView);
+using FnGetViewFrustumBounds      = void(__fastcall*)(void* outFrustum, const double* viewProjMatrix, uint8_t bUseNearPlane, uint8_t bUseFarPlane, const void* overrideNearPlane);
 using FnWidgetIsVisible           = uint8_t(__fastcall*)(void* widget);
 using FnViewportSubsysGet         = void*(__fastcall*)(void* gameInst);
 using FnViewportSubsysHasWidget   = uint8_t(__fastcall*)(void* subsys, void* userWidget);
@@ -384,6 +390,7 @@ static FnSpawnerCheck             g_OrigSpawnerCheck = nullptr;
 static FnMidSetScalar             g_MidSetScalar = nullptr;
 static FnLandscapeSetForcedLOD    g_LandscapeSetForcedLOD = nullptr;
 static FnGetCameraView            g_OrigGetCameraView = nullptr;
+static FnGetViewFrustumBounds     g_OrigGetViewFrustumBounds = nullptr;
 static FnWidgetIsVisible          g_WidgetIsVisible = nullptr;
 static FnViewportSubsysGet        g_ViewportSubsysGet = nullptr;
 static FnViewportSubsysHasWidget  g_ViewportSubsysHasWidget = nullptr;
@@ -724,23 +731,25 @@ static void ApplyCVarsOnGameThread(bool fogOnly = false, bool forceReapply = fal
         applyFloat(L"foliage.CullDistanceScale", vanFoliage * effScale, vanFoliage, false);
         applyFloat(L"grass.CullDistanceScale", vanGrass * effScale, vanGrass, false);
 
-        // Curve Edge Fix: on curved maps with a partial curve (0% < CurveScale < 100%),
-        // disable frustum/occlusion/foliage culling so far terrain & trees bent downward by the WPO shader
-        // never blink out near the top edge of the screen. Automatically off at 0%, 100%, flat maps, or Monster Marathon!
+        // Low-cost 3-layer Curve Edge Fix (keeps CPU FrustumCull, FoliageCull, and Hardware/HZB Occlusion ON!):
+        //   1) HookGetViewFrustumBounds asymmetrically widens perspective ViewFrustum + HISM cluster frustums
+        //   2) r.ExpandAllOcclusionTestedBBoxesAmount pads HW Occlusion Queries & HZB bboxes by 20m
+        //   3) r.CullInstances = 0 skips only the redundant GPU tight-[-1,+1] instance clip (which ignores ViewFrustum)
         const bool inMarathon  = g_InMonsterMarathon.load(std::memory_order_relaxed);
         const bool mapHasCurve = g_CurrentMapHasCurve.load(std::memory_order_relaxed);
-        const bool partialEdgeFix = active && !inMarathon && mapHasCurve && cfg.CurveEdgeFix &&
-            (cfg.CurveScale > 0.001f && cfg.CurveScale < 0.999f);
+        const bool edgeFix     = active && !inMarathon && mapHasCurve && cfg.CurveEdgeFix && (cfg.CurveScale < 0.999f);
 
-        int vanFoliageDisCull = getVanillaInt(L"foliage.DisableCull", 0);
-        int vanCullInst       = getVanillaInt(L"r.CullInstances", 1);
-        int vanFrustumCull    = getVanillaInt(L"r.Visibility.FrustumCull.Enabled", 1);
-        int vanOcclusion      = getVanillaInt(L"r.AllowOcclusionQueries", 1);
+        int   vanFoliageDisCull = getVanillaInt(L"foliage.DisableCull", 0);
+        int   vanCullInst       = getVanillaInt(L"r.CullInstances", 1);
+        int   vanFrustumCull    = getVanillaInt(L"r.Visibility.FrustumCull.Enabled", 1);
+        int   vanOcclusion      = getVanillaInt(L"r.AllowOcclusionQueries", 1);
+        float vanExpandOcc      = getVanillaFloat(L"r.ExpandAllOcclusionTestedBBoxesAmount", 0.0f);
 
-        applyInt(L"foliage.DisableCull", (inf || partialEdgeFix) ? 1 : vanFoliageDisCull, vanFoliageDisCull);
-        applyInt(L"r.CullInstances", partialEdgeFix ? 0 : vanCullInst, vanCullInst);
-        applyInt(L"r.Visibility.FrustumCull.Enabled", partialEdgeFix ? 0 : vanFrustumCull, vanFrustumCull);
-        applyInt(L"r.AllowOcclusionQueries", partialEdgeFix ? 0 : vanOcclusion, vanOcclusion);
+        applyInt(L"foliage.DisableCull", inf ? 1 : vanFoliageDisCull, vanFoliageDisCull);
+        applyInt(L"r.Visibility.FrustumCull.Enabled", vanFrustumCull, vanFrustumCull);
+        applyInt(L"r.AllowOcclusionQueries", vanOcclusion, vanOcclusion);
+        applyFloat(L"r.ExpandAllOcclusionTestedBBoxesAmount", edgeFix ? 2000.0f : vanExpandOcc, vanExpandOcc, false);
+        applyInt(L"r.CullInstances", edgeFix ? 0 : vanCullInst, vanCullInst);
 
         // Distant shadows (keeps shadows visible on distant monsters, trees & scenery!)
         float shadowDistMult = inf ? 6.0f : (effScale > 6.0f ? 6.0f : effScale);
@@ -1070,18 +1079,19 @@ static int ApplyAllDistanceOverridesSafe(bool infiniteDraw, float drawScale, boo
             if (SafeReadUObjectFName(clsPtr, &cfn)) subclassCounts[cfn]++;
         }
 
-        // 0. ULandscapeComponent (Terrain Full Detail -> ForcedLOD = 0, restore vanilla when off)
+        // 0. ULandscapeComponent (Terrain Full Detail -> ForcedLOD = 0)
         if (kind == CompKind::Landscape) {
             int32_t curLod = -1;
-            if (!SafeReadLandscapeForcedLOD(obj, &curLod)) continue;
-            uint64_t key = reinterpret_cast<uint64_t>(obj) ^ ((uint64_t)idx << 32);
-            auto it = g_VanillaLandscapeLod.find(key);
-            if (it == g_VanillaLandscapeLod.end()) {
-                it = g_VanillaLandscapeLod.emplace(key, curLod).first;
-            }
-            int32_t targetLod = terrainFullDetail ? 0 : it->second;
-            if (curLod != targetLod) {
-                if (SafeCallLandscapeSetForcedLOD(obj, targetLod)) ++cntLand;
+            if (SafeReadLandscapeForcedLOD(obj, &curLod)) {
+                uint64_t key = reinterpret_cast<uint64_t>(obj) ^ ((uint64_t)idx << 32);
+                auto it = g_VanillaLandscapeLod.find(key);
+                if (it == g_VanillaLandscapeLod.end()) {
+                    it = g_VanillaLandscapeLod.emplace(key, curLod).first;
+                }
+                int32_t targetLod = terrainFullDetail ? 0 : it->second;
+                if (curLod != targetLod) {
+                    if (SafeCallLandscapeSetForcedLOD(obj, targetLod)) ++cntLand;
+                }
             }
             continue;
         }
@@ -1152,7 +1162,8 @@ static int ApplyAllDistanceOverridesSafe(bool infiniteDraw, float drawScale, boo
 
     if (cntSM > 0 || cntISM > 0 || cntIsmPrim > 0 || cntHCC > 0 || cntLand > 0) {
         LogMsg("Distances/Terrain applied (inf=%d scale=x%.2f fullLand=%d): SM=%d ISM=%d ISM_Prim=%d HCC=%d LandLOD=%d",
-            infiniteDraw ? 1 : 0, drawScale, terrainFullDetail ? 1 : 0, cntSM, cntISM, cntIsmPrim, cntHCC, cntLand);
+            infiniteDraw ? 1 : 0, drawScale, terrainFullDetail ? 1 : 0,
+            cntSM, cntISM, cntIsmPrim, cntHCC, cntLand);
     }
     return cntSM + cntISM + cntIsmPrim + cntHCC + cntLand;
 }
@@ -2349,6 +2360,58 @@ static void __fastcall HookGetCameraView(void* camComp, float deltaTime, void* d
 }
 
 // =============================================================================
+// Low-Cost Curve Edge Fix: Asymmetric Perspective ViewFrustum Expansion
+// Hooks GetViewFrustumBounds core (exe+0x3C104A0), which feeds BOTH:
+//   - FSceneView::ViewFrustum (StaticMesh, Landscape, Skeletal, Niagara, etc.)
+//   - FHierarchicalStaticMeshSceneProxy (HISM / FoliageISM bamboo clusters!)
+// Keeps all native UE5 cullers ON (behind-camera frustum, hardware occlusion,
+// foliage distance/cluster culling) while expanding the TOP plane (+2.80) and
+// slightly widening Left/Right (+-1.35) & Bottom (-1.30) for perspective views.
+// Orthographic shadow cascades (wLenSq == 0) are left 100% untouched.
+// =============================================================================
+static std::atomic<bool> g_LoggedFrustumHook{ false };
+
+static void __fastcall HookGetViewFrustumBounds(
+    void* outFrustum,
+    const double* viewProjMatrix,
+    uint8_t bUseNearPlane,
+    uint8_t bUseFarPlane,
+    const void* overrideNearPlane)
+{
+    if (g_EdgeFixFast.load(std::memory_order_relaxed) && viewProjMatrix) {
+        // Distinguish Perspective camera views (including HISM LocalToWorld * ViewProj)
+        // from Orthographic directional shadow cascades (where col 3 is [0, 0, 0, 1]).
+        const double w0 = viewProjMatrix[3];
+        const double w1 = viewProjMatrix[7];
+        const double w2 = viewProjMatrix[11];
+        const double wLenSq = w0 * w0 + w1 * w1 + w2 * w2;
+        if (std::isfinite(wLenSq) && wLenSq >= 1e-4) {
+            constexpr double kSideLim = 1.50;
+            constexpr double kTopLim  = 3.00;
+            constexpr double kBotLim  = -1.40;
+            constexpr double kMidY    = 0.5 * (kTopLim + kBotLim); // +0.80
+            constexpr double kHalfY   = 0.5 * (kTopLim - kBotLim); //  2.20
+
+            alignas(16) double m2[16];
+            for (int r = 0; r < 4; ++r) {
+                const int i = r * 4;
+                const double w = viewProjMatrix[i + 3];
+                m2[i + 0] = viewProjMatrix[i + 0] / kSideLim;
+                m2[i + 1] = (viewProjMatrix[i + 1] - kMidY * w) / kHalfY;
+                m2[i + 2] = viewProjMatrix[i + 2];
+                m2[i + 3] = w;
+            }
+            if (!g_LoggedFrustumHook.exchange(true, std::memory_order_relaxed)) {
+                LogMsg("Curve Edge Fix ViewFrustum hook active (Top x%.2f, Bot x%.2f, Side x%.2f)", kTopLim, -kBotLim, kSideLim);
+            }
+            g_OrigGetViewFrustumBounds(outFrustum, m2, bUseNearPlane, bUseFarPlane, overrideNearPlane);
+            return;
+        }
+    }
+    g_OrigGetViewFrustumBounds(outFrustum, viewProjMatrix, bUseNearPlane, bUseFarPlane, overrideNearPlane);
+}
+
+// =============================================================================
 // Monster Marathon (DLC Expedition Minigame) Auto-Restore
 // Zero-cost fast path when BP_ExpeditionMinigame_C is not even loaded in FName pool!
 // =============================================================================
@@ -3085,6 +3148,7 @@ static void ApplyAllOverridesToInstance(void* inst, bool forceAll = false) {
             if (pd.role == ScalarRole::TotalOffsetMult) {
                 bool hasCurve = (vanillaVal > 0.001f);
                 if (g_CurrentMapHasCurve.exchange(hasCurve, std::memory_order_relaxed) != hasCurve) {
+                    SyncFastVisualFlagsLocked();
                     g_PendingCVars.store(true, std::memory_order_relaxed);
                 }
             }
@@ -3227,6 +3291,7 @@ static bool __fastcall HookSetScalarParameterValue(void* inst, uint64_t paramNam
                 if (rit->second == ScalarRole::TotalOffsetMult) {
                     bool hasCurve = (value > 0.001f);
                     if (g_CurrentMapHasCurve.exchange(hasCurve, std::memory_order_relaxed) != hasCurve) {
+                        SyncFastVisualFlagsLocked();
                         g_PendingCVars.store(true, std::memory_order_relaxed);
                     }
                 }
@@ -3276,6 +3341,10 @@ static void __fastcall HookUpdateRenderState(void* inst, uint8_t bRecreateUnifor
         if ((nowM - g_LastMarathonCheckTick) >= 500) {
             g_LastMarathonCheckTick = nowM;
             if (CheckMonsterMarathonSafe()) {
+                {
+                    std::lock_guard<std::mutex> lock(g_StateMutex);
+                    SyncFastVisualFlagsLocked();
+                }
                 g_PendingReapplyAll.store(true, std::memory_order_relaxed);
             }
         }
@@ -3455,7 +3524,7 @@ static DWORD WINAPI ModWorkerThread(LPVOID) {
     // Open log file with read-sharing so it can be inspected while the game runs
     g_LogFile = _wfsopen(g_LogPath, L"w", _SH_DENYWR);
     LogMsg("============================================================");
-    LogMsg("DQM4 Flat World & Monster Overlay v3.5.4 starting...");
+    LogMsg("DQM4 Flat World & Monster Overlay v3.5.7 starting...");
 
     LoadConfig();
     if (!g_Cfg.Enabled) {
@@ -3568,6 +3637,12 @@ static DWORD WINAPI ModWorkerThread(LPVOID) {
         0x48, 0x81, 0xEC, 0xD8, 0x02, 0x00, 0x00, 0x48, 0x8B, 0x05, -1, -1, -1, -1,
         0x48, 0x33, 0xC4, 0x48, 0x89, 0x85, 0x20, 0x01, 0x00, 0x00,
         0x49, 0x89, 0x5B, 0x20, 0x49, 0x8B, 0xF8
+    };
+    // GetViewFrustumBounds core (exe+0x3C104A0): builds View.ViewFrustum & HISM cluster frustums (17-byte clean prologue)
+    const int16_t patGetViewFrustumBounds[] = {
+        0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x18, 0x55, 0x56, 0x57,
+        0x48, 0x81, 0xEC, 0xA0, 0x00, 0x00, 0x00,
+        0x0F, 0x29, 0x70, 0xD8, 0x48, 0x8D, 0xB1, 0xD4, 0x00, 0x00, 0x00
     };
     const int16_t patWidgetIsVisible[] = {
         0x40, 0x57, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x8D, 0x54, 0x24, 0x20,
@@ -3696,6 +3771,7 @@ static DWORD WINAPI ModWorkerThread(LPVOID) {
     uint8_t* addrMidSetScalar    = PatternScan(codeSec, patMidSetScalar,     _countof(patMidSetScalar));
     uint8_t* addrLandSetForced   = PatternScan(codeSec, patLandSetForcedLOD, _countof(patLandSetForcedLOD));
     uint8_t* addrGetCameraView   = PatternScan(codeSec, patGetCameraView,    _countof(patGetCameraView));
+    uint8_t* addrGetViewFrustum  = PatternScan(codeSec, patGetViewFrustumBounds, _countof(patGetViewFrustumBounds));
     uint8_t* addrWidgetIsVisible = PatternScan(codeSec, patWidgetIsVisible,    _countof(patWidgetIsVisible));
     uint8_t* addrExecInViewport  = PatternScan(codeSec, patExecIsInViewport,   _countof(patExecIsInViewport));
     uint8_t* addrTextToString    = PatternScan(codeSec, patTextToString,       _countof(patTextToString));
@@ -3861,6 +3937,11 @@ static DWORD WINAPI ModWorkerThread(LPVOID) {
     if (addrGetCameraView) {
         if (InstallDetour(addrGetCameraView, (void*)HookGetCameraView, 19, (void**)&g_OrigGetCameraView)) {
             LogMsg("Resolved & hooked Camera::GetCameraView:   exe+0x%llX", rva(addrGetCameraView));
+        }
+    }
+    if (addrGetViewFrustum) {
+        if (InstallDetour(addrGetViewFrustum, (void*)HookGetViewFrustumBounds, 17, (void**)&g_OrigGetViewFrustumBounds)) {
+            LogMsg("Resolved & hooked GetViewFrustumBounds:    exe+0x%llX", rva(addrGetViewFrustum));
         }
     }
 

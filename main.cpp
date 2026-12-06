@@ -1291,14 +1291,21 @@ struct CachedLibraryStatus {
     ULONGLONG lastTick = 0;
 };
 
+struct CachedPtrFlag {
+    uint32_t nameIdx = 0;
+    bool     value = false;
+};
+
 static std::unordered_map<int32_t, CachedSpeciesMeta> g_SpeciesCache;
 static std::unordered_map<int32_t, CachedLibraryStatus> g_LibraryCache;
-static std::unordered_map<void*, bool> g_GameCharClassCache;
-static std::unordered_map<void*, bool> g_CamSkipCache;
+static std::unordered_map<void*, CachedPtrFlag> g_GameCharClassCache;
+static std::unordered_map<void*, CachedPtrFlag> g_CamSkipCache;
 static std::vector<CachedFieldMonsterActor> g_CachedFieldMonsters;
 static ULONGLONG g_LastMonsterActorScanTick = 0;
 static int32_t   g_CachedOverlayLang = -1;
 static bool      g_LoggedOverlaySample = false;
+static std::unordered_set<void*> g_LoggedSkippedActors;
+static int       g_SkipDiagLogCount = 0;
 
 static bool SafeIsWidgetInViewport(void* widget);
 static bool SafeIsWidgetVisible(void* widget);
@@ -1438,13 +1445,16 @@ static const CachedSpeciesMeta* GetOrCacheSpeciesMeta(int32_t kindId, int32_t la
     return &res.first->second;
 }
 
-static bool SafeIsGameCharacterClass(void* cls, uint32_t fnGameChar) {
+static bool SafeIsGameCharacterClass(void* cls, uint32_t clsNameIdx, uint32_t fnGameChar) {
     auto it = g_GameCharClassCache.find(cls);
-    if (it != g_GameCharClassCache.end()) return it->second;
+    if (it != g_GameCharClassCache.end() && it->second.nameIdx == clsNameIdx) {
+        return it->second.value;
+    }
     bool match = false;
+    bool faulted = false;
     __try {
         void* cur = cls;
-        for (int d = 0; cur && d < 16; ++d) {
+        for (int d = 0; cur && d < 24; ++d) {
             uint32_t cmpIdx = *reinterpret_cast<uint32_t*>((uint8_t*)cur + 0x18);
             if (cmpIdx == fnGameChar) { match = true; break; }
             void* super = *reinterpret_cast<void**>((uint8_t*)cur + 0x40);
@@ -1453,8 +1463,12 @@ static bool SafeIsGameCharacterClass(void* cls, uint32_t fnGameChar) {
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         match = false;
+        faulted = true;
     }
-    g_GameCharClassCache.emplace(cls, match);
+    if (!faulted) {
+        if (g_GameCharClassCache.size() > 2048) g_GameCharClassCache.clear();
+        g_GameCharClassCache[cls] = { clsNameIdx, match };
+    }
     return match;
 }
 
@@ -1465,11 +1479,11 @@ static bool SafeCheckFieldEnemyActor(void* actor, int32_t* outFmsId, int32_t* ou
     __try {
         if (!actor) return false;
         // AGameCharacter::_character_type (+0x730) == ECharacterType::FieldEnemy (2),
-        // or Custom (0) with an active FieldMonsterPlacement (+0x820 == 1) and valid fmsId > 0
+        // or active FieldMonsterPlacement (+0x820 == 1) with valid fmsId > 0 (excluding FarmMonster=3 & Npc=4)
         const uint8_t charType     = *reinterpret_cast<uint8_t*>((uint8_t*)actor + 0x730);
         const int32_t fmsId        = *reinterpret_cast<int32_t*>((uint8_t*)actor + 0x814);
         const uint8_t hasPlacement = *reinterpret_cast<uint8_t*>((uint8_t*)actor + 0x820);
-        const bool isFieldEnemy    = (charType == 2) || (charType == 0 && hasPlacement == 1 && fmsId > 0);
+        const bool isFieldEnemy    = (charType == 2) || (hasPlacement == 1 && fmsId > 0 && charType != 3 && charType != 4);
         if (!isFieldEnemy) return false;
         if (fmsId < 0 || fmsId >= 0x334) return false;
 
@@ -1616,7 +1630,22 @@ static bool SafeVerifyActorAlive(const CachedFieldMonsterActor& a) {
 // IMPORTANT: NEVER include 0x40 (RF_Transient), which is set on dynamically spawned actors!
 static constexpr uint32_t kSkipObjectFlags = 0x00018030u;
 
-static void ScanMonsterSliceSafe(FUObjectItem* chunk, int32_t baseIdx, int32_t startI, int32_t endI, uint32_t fnGameChar, void*& lastRejectedCls, std::vector<CachedFieldMonsterActor>& outList) {
+struct SkippedCharCandidate {
+    void*    actor = nullptr;
+    void*    clsPtr = nullptr;
+    uint32_t objFlags = 0;
+    uint8_t  charType = 0;
+    uint8_t  hasPlacement = 0;
+    int32_t  fmsId = -1;
+    double   rx = 0.0, ry = 0.0, rz = 0.0;
+};
+
+static void ScanMonsterSliceSafe(
+    FUObjectItem* chunk, int32_t baseIdx, int32_t startI, int32_t endI,
+    uint32_t fnGameChar, void*& lastRejectedCls,
+    std::vector<CachedFieldMonsterActor>& outList,
+    std::vector<SkippedCharCandidate>* outSkipped)
+{
     __try {
         for (int32_t i = startI; i < endI; ++i) {
             const FUObjectItem& item = chunk[i];
@@ -1625,12 +1654,15 @@ static void ScanMonsterSliceSafe(FUObjectItem* chunk, int32_t baseIdx, int32_t s
             void* clsPtr = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(obj) + 0x10);
             if (!clsPtr || clsPtr == lastRejectedCls) continue;
 
+            // Validate cached UClass* against its live FName comparison index so GC-recycled
+            // Blueprint UClass* addresses can never suffer stale false-negative cache hits!
+            const uint32_t clsNameIdx = *reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(clsPtr) + 0x18);
             auto it = g_GameCharClassCache.find(clsPtr);
             bool isChar = false;
-            if (it != g_GameCharClassCache.end()) {
-                isChar = it->second;
+            if (it != g_GameCharClassCache.end() && it->second.nameIdx == clsNameIdx) {
+                isChar = it->second.value;
             } else {
-                isChar = SafeIsGameCharacterClass(clsPtr, fnGameChar);
+                isChar = SafeIsGameCharacterClass(clsPtr, clsNameIdx, fnGameChar);
             }
             if (!isChar) {
                 lastRejectedCls = clsPtr;
@@ -1641,13 +1673,25 @@ static void ScanMonsterSliceSafe(FUObjectItem* chunk, int32_t baseIdx, int32_t s
             const uint32_t objFlags = *reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(obj) + 0x08);
             if (objFlags & kSkipObjectFlags) continue;
 
-            // Fast inline check: FieldEnemy (2), or Custom (0) with active FieldMonsterPlacement (+0x820 == 1)
+            // Fast inline check: FieldEnemy (2), or active FieldMonsterPlacement (+0x820 == 1) excluding Farm/Npc
             const uint8_t charType     = *reinterpret_cast<uint8_t*>(reinterpret_cast<uint8_t*>(obj) + 0x730);
             const int32_t fmsId        = *reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(obj) + 0x814);
             const uint8_t hasPlacement = *reinterpret_cast<uint8_t*>(reinterpret_cast<uint8_t*>(obj) + 0x820);
-            const bool isFieldEnemy    = (charType == 2) || (charType == 0 && hasPlacement == 1 && fmsId > 0);
-            if (!isFieldEnemy) continue;
-            if (fmsId < 0 || fmsId >= 0x334) continue;
+            const bool isFieldEnemy    = (charType == 2) || (hasPlacement == 1 && fmsId > 0 && charType != 3 && charType != 4);
+            if (!isFieldEnemy || fmsId < 0 || fmsId >= 0x334) {
+                // Capture non-Farm / non-NPC skipped AGameCharacters for lightweight nearby diagnostic
+                if (outSkipped && outSkipped->size() < 8 && charType != 3 && charType != 4) {
+                    void* rc = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(obj) + 0x1B8);
+                    double rx = 0.0, ry = 0.0, rz = 0.0;
+                    if (rc) {
+                        rx = *reinterpret_cast<double*>(reinterpret_cast<uint8_t*>(rc) + 0x200);
+                        ry = *reinterpret_cast<double*>(reinterpret_cast<uint8_t*>(rc) + 0x208);
+                        rz = *reinterpret_cast<double*>(reinterpret_cast<uint8_t*>(rc) + 0x210);
+                    }
+                    outSkipped->push_back({ obj, clsPtr, objFlags, charType, hasPlacement, fmsId, rx, ry, rz });
+                }
+                continue;
+            }
 
             if ((objFlags & 0x00000040u) != 0 && g_MonsterDiagLogCount < 6) {
                 ++g_MonsterDiagLogCount;
@@ -1659,16 +1703,20 @@ static void ScanMonsterSliceSafe(FUObjectItem* chunk, int32_t baseIdx, int32_t s
     } __except (EXCEPTION_EXECUTE_HANDLER) {}
 }
 
-static void ScanMonsterChunkSafe(FUObjectItem* chunk, int32_t baseIdx, int32_t count, uint32_t fnGameChar, std::vector<CachedFieldMonsterActor>& outList) {
+static void ScanMonsterChunkSafe(
+    FUObjectItem* chunk, int32_t baseIdx, int32_t count,
+    uint32_t fnGameChar, std::vector<CachedFieldMonsterActor>& outList,
+    std::vector<SkippedCharCandidate>* outSkipped)
+{
     void* lastRejectedCls = nullptr;
     // Sub-batch by 256 objects per SEH frame so a single invalid UObject can never abort the rest of a 65,536-object chunk
     for (int32_t startI = 0; startI < count; startI += 256) {
         const int32_t endI = (std::min)(startI + 256, count);
-        ScanMonsterSliceSafe(chunk, baseIdx, startI, endI, fnGameChar, lastRejectedCls, outList);
+        ScanMonsterSliceSafe(chunk, baseIdx, startI, endI, fnGameChar, lastRejectedCls, outList, outSkipped);
     }
 }
 
-static void RefreshCachedFieldMonstersSafe() {
+static void RefreshCachedFieldMonstersSafe(const OverlayCamera& cam) {
     if (!g_UObjectChunksPtr || !g_UObjectNumPtr || !g_NameCtor) return;
     static uint32_t fnGameChar = 0;
     if (fnGameChar == 0) {
@@ -1683,13 +1731,40 @@ static void RefreshCachedFieldMonstersSafe() {
     if (!chunks || numElements <= 0 || numElements > 4000000) return;
 
     g_CachedFieldMonsters.clear();
+    std::vector<SkippedCharCandidate> skipped;
+    std::vector<SkippedCharCandidate>* skippedPtr = (g_SkipDiagLogCount < 8) ? &skipped : nullptr;
+
     const int32_t numChunks = (numElements + 65535) >> 16;
     for (int32_t c = 0; c < numChunks; ++c) {
         FUObjectItem* chunk = chunks[c];
         if (!chunk) continue;
         const int32_t baseIdx = c << 16;
         const int32_t count = (std::min)(65536, numElements - baseIdx);
-        ScanMonsterChunkSafe(chunk, baseIdx, count, fnGameChar, g_CachedFieldMonsters);
+        ScanMonsterChunkSafe(chunk, baseIdx, count, fnGameChar, g_CachedFieldMonsters, skippedPtr);
+    }
+
+    // Log any nearby non-player skipped AGameCharacter once (helps pinpoint rare event/interaction monsters!)
+    if (!skipped.empty() && cam.valid && g_SkipDiagLogCount < 8) {
+        for (const auto& sc : skipped) {
+            if (g_SkipDiagLogCount >= 8) break;
+            if (g_LoggedSkippedActors.count(sc.actor)) continue;
+            if (!std::isfinite(sc.rx) || !std::isfinite(sc.ry) || !std::isfinite(sc.rz)) continue;
+            if (fabs(sc.rx) < 1.0 && fabs(sc.ry) < 1.0 && fabs(sc.rz) < 1.0) continue;
+            const double dx = sc.rx - cam.x, dy = sc.ry - cam.y, dz = sc.rz - cam.z;
+            const double distCm = std::sqrt(dx * dx + dy * dy + dz * dz);
+            if (distCm > 1800.0) continue; // within 18m of camera
+            uint64_t clsFn = 0, objFn = 0;
+            SafeReadUObjectFName(sc.clsPtr, &clsFn);
+            SafeReadUObjectFName(sc.actor, &objFn);
+            std::wstring clsName = FNameToWString(clsFn);
+            std::wstring objName = FNameToWString(objFn);
+            if (ContainsInsensitive(clsName, L"Player") || ContainsInsensitive(objName, L"Player")) continue;
+            g_LoggedSkippedActors.insert(sc.actor);
+            ++g_SkipDiagLogCount;
+            LogMsg("Overlay SkipDiag: cls='%s' obj='%s' dist=%.1fm charType=%u hasPlace=%u fmsId=%d flags=0x%X",
+                WStringToUtf8(clsName).c_str(), WStringToUtf8(objName).c_str(),
+                distCm / 100.0, (unsigned)sc.charType, (unsigned)sc.hasPlacement, sc.fmsId, sc.objFlags);
+        }
     }
 }
 
@@ -1900,7 +1975,7 @@ static void TickMonsterOverlayOnGameThread(const OverlayCamera& cam) {
     // Rescan GUObjectArray for newly spawned field monsters every 750ms (chunk-level SEH: < 0.2ms!)
     if ((now - g_LastMonsterActorScanTick) >= 750) {
         g_LastMonsterActorScanTick = now;
-        RefreshCachedFieldMonstersSafe();
+        RefreshCachedFieldMonstersSafe(cam);
     }
 
     // Capture live monster world positions on EVERY camera frame (~1us for ~10 actors)
@@ -2005,17 +2080,18 @@ static bool SafeReadCameraView(void* desiredView, OverlayCamera* outCam) {
 }
 
 static bool IsSkippedCaptureCamera(void* camComp) {
-    auto it = g_CamSkipCache.find(camComp);
-    if (it != g_CamSkipCache.end()) return it->second;
-    bool skip = false;
     uint64_t fn = 0;
-    if (SafeReadUObjectFName(camComp, &fn)) {
-        std::wstring nm = FNameToWString(fn);
-        if (ContainsInsensitive(nm, L"capture") || ContainsInsensitive(nm, L"radar") || ContainsInsensitive(nm, L"photo")) {
-            skip = true;
-        }
+    if (!SafeReadUObjectFName(camComp, &fn)) return false;
+    const uint32_t nameIdx = static_cast<uint32_t>(fn & 0xFFFFFFFFULL);
+    auto it = g_CamSkipCache.find(camComp);
+    if (it != g_CamSkipCache.end() && it->second.nameIdx == nameIdx) return it->second.value;
+    bool skip = false;
+    std::wstring nm = FNameToWString(fn);
+    if (ContainsInsensitive(nm, L"capture") || ContainsInsensitive(nm, L"radar") || ContainsInsensitive(nm, L"photo")) {
+        skip = true;
     }
-    g_CamSkipCache.emplace(camComp, skip);
+    if (g_CamSkipCache.size() > 256) g_CamSkipCache.clear();
+    g_CamSkipCache[camComp] = { nameIdx, skip };
     return skip;
 }
 
@@ -3161,7 +3237,7 @@ static DWORD WINAPI ModWorkerThread(LPVOID) {
     // Open log file with read-sharing so it can be inspected while the game runs
     g_LogFile = _wfsopen(g_LogPath, L"w", _SH_DENYWR);
     LogMsg("============================================================");
-    LogMsg("DQM4 Flat World & Monster Overlay v3.5.1 starting...");
+    LogMsg("DQM4 Flat World & Monster Overlay v3.5.2 starting...");
 
     LoadConfig();
     if (!g_Cfg.Enabled) {

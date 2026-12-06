@@ -6,7 +6,7 @@ struct ModConfig {
     bool Enabled = true;
     float CurveScale = 0.05f;
     bool CurveEdgeFix = true;
-    float PlaneDistanceScale = 1.00f;
+    float PlaneDistanceScale = 2.50f;
 
     float FogOpacityScale = 0.15f;   // 0.00 = Off, 1.00 = Vanilla, up to 2.00
     float FogDistanceScale = 1.00f;  // 0.50 to 6.00 (GradientDistance multiplier)

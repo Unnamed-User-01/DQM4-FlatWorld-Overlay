@@ -141,7 +141,7 @@ static ModConfig MakeDefaultModConfig() {
     c.Enabled = true;
     c.CurveScale = 0.05f;
     c.CurveEdgeFix = true;
-    c.PlaneDistanceScale = 1.00f;
+    c.PlaneDistanceScale = 2.50f;
     c.FogOpacityScale = 0.15f;
     c.FogDistanceScale = 1.00f;
     c.RimLightScale = 0.00f;
@@ -195,7 +195,7 @@ static void SwitchTab(HWND hwnd, int tab) {
     for (HWND h : g_Tab0Controls) ShowWindow(h, g_ActiveTab == 0 ? SW_SHOW : SW_HIDE);
     for (HWND h : g_Tab1Controls) ShowWindow(h, g_ActiveTab == 1 ? SW_SHOW : SW_HIDE);
 
-    SetDlgItemTextW(hwnd, IDC_TAB_FLATWORLD, g_ActiveTab == 0 ? L"[ Flat World & Graphics ]" : L"Flat World & Graphics");
+    SetDlgItemTextW(hwnd, IDC_TAB_FLATWORLD, g_ActiveTab == 0 ? L"[ Flat World && Graphics ]" : L"Flat World && Graphics");
     SetDlgItemTextW(hwnd, IDC_TAB_OVERLAY,   g_ActiveTab == 1 ? L"[ Monster Overlay ]"       : L"Monster Overlay");
     InvalidateRect(hwnd, nullptr, TRUE);
 }
@@ -389,7 +389,7 @@ static void CreateControls(HWND hwnd) {
     // Top 2-tab switcher
     const int tabGap = 10;
     const int tabW = (winW - 2 * padX - tabGap) / 2;
-    HWND hTab0 = CreateWindowExW(0, L"BUTTON", L"[ Flat World & Graphics ]",
+    HWND hTab0 = CreateWindowExW(0, L"BUTTON", L"[ Flat World && Graphics ]",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
         padX, y, tabW, 28, hwnd, (HMENU)IDC_TAB_FLATWORLD, nullptr, nullptr);
     HWND hTab1 = CreateWindowExW(0, L"BUTTON", L"Monster Overlay",

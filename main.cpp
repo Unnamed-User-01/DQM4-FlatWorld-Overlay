@@ -195,7 +195,7 @@ static ModConfig ReadConfigFromIni() {
     if (c.CurveScale < 0.0f) c.CurveScale = 0.0f;
     if (c.CurveScale > 2.0f) c.CurveScale = 2.0f;
     c.CurveEdgeFix = ReadIniInt(L"Settings", L"CurveEdgeFix", 1) != 0;
-    c.PlaneDistanceScale = ReadIniFloat(L"Settings", L"PlaneDistanceScale", 1.00f);
+    c.PlaneDistanceScale = ReadIniFloat(L"Settings", L"PlaneDistanceScale", 2.50f);
     if (c.PlaneDistanceScale < 0.1f) c.PlaneDistanceScale = 0.1f;
 
     if (HasIniKey(L"Visuals", L"FogOpacityScale")) {
@@ -3156,7 +3156,7 @@ static void ApplyAllOverridesToInstance(void* inst, bool forceAll = false) {
             float targetVal = vanillaVal;
             if (ComputeOverrideByRole(*info, pd.role, vanillaVal, g_Cfg, g_ModActive, targetVal)) {
                 auto lit = lastMap.find(pd.fname);
-                if (forceAll || lit == lastMap.end() || fabsf(lit->second - targetVal) > 0.00001f) {
+                if (forceAll || lit == lastMap.end() || fabsf(lit->second - targetVal) > 1e-7f) {
                     lastMap[pd.fname] = targetVal;
                     toApply.push_back({ pd.fname, targetVal });
                 }

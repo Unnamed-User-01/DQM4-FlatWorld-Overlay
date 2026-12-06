@@ -13,7 +13,7 @@ It combines two independently toggleable features inside a single drop-in DLL wi
 ## Features
 
 ### Tab 1 — Flat World & Graphics
-- **World Curvature (`0%`–`150%`, default `5%`)** & **Flat Distance Before Curve**: flattens or tones down the rolling globe curvature, with `GetScalarParameterValue` / `GetVectorParameterValue` hooks so battles and cutscenes never corrupt curvature.
+- **World Curvature (`0%`–`150%`, default `5%`)** & **Flat Distance Before Curve (`0.50x`–`3.00x`, default `2.50x`)**: flattens or tones down the rolling globe curvature, with `GetScalarParameterValue` / `GetVectorParameterValue` hooks so battles and cutscenes never corrupt curvature.
 - **Curve Edge Fix (default: On)**: prevents distant cliffs, foliage, and props from disappearing near screen edges when flattening or reducing curvature (`0%`–`99%`) on curved overworld maps, using a low-cost asymmetric frustum hook + occlusion bounds margin so native UE5 frustum, foliage, and occlusion culling stay active for full FPS; turns itself off automatically indoors, at `100%`, and during *Monster Marathon*.
 - **Terrain Full Detail (`LOD 0`, default: On)**: forces full terrain detail via `ULandscapeComponent::SetForcedLOD(0)` to eliminate distant terrain poking through cliffs (restores vanilla LOD when unchecked).
 - **Smooth Horizon Fog Opacity (`0%`–`200%`, default `15%`)** & **Fog Distance (`0.50x`–`6.00x`)**: event-driven native PostProcess hooks (`FogOpacity` / `GradientDistance` on `MID_PPMI_Depth_Fog_*`) with zero per-frame polling and zero flash on weather/zone transitions (`0%` disables depth & volumetric fog completely).

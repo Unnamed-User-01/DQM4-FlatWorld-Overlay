@@ -5,6 +5,8 @@
 #include <vector>
 #include "gui.h"
 
+struct ImDrawList;
+
 struct OverlayCamera {
     double x = 0.0, y = 0.0, z = 0.0;
     double pitch = 0.0, yaw = 0.0, roll = 0.0;
@@ -36,7 +38,7 @@ struct OverlayOfficialLabels {
     std::wstring rareDropLabel;   // DT_UITextMonsterLibrary[4] ("Rare" / ...)
 };
 
-// Lifecycle
+// Lifecycle (now in-process via render_hook + Dear ImGui; zero background overlay thread!)
 void StartMonsterOverlay();
 void ShutdownMonsterOverlay();
 
@@ -45,6 +47,12 @@ void UpdateOverlayConfig(const ModConfig& cfg);
 void SetOverlayFieldAllowed(bool allowed);
 void SetOverlayLanguage(int32_t langId, const OverlayOfficialLabels& officialLabels); // 0=JA..8=KO
 bool IsMonsterOverlayActive(); // True only when enabled, in active field gameplay, triggered, and game is focused
+
+// Called by render_hook on every Present frame (nanosecond fast-path when inactive)
+bool UpdateOverlayTriggerState(bool triggerPressed, HWND gameHwnd);
+
+// Called by render_hook when active to draw all overhead monster cards directly into ImDrawList
+void RenderMonsterOverlayImGui(ImDrawList* dl, float viewW, float viewH, float dtSec);
 
 // Publishes camera + monster world positions from the EXACT same game frame (eliminates camera/monster desync!)
 void PublishOverlayFrame(const OverlayCamera& cam, std::vector<OverlayMonsterInfo>&& monsters);

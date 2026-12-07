@@ -1,16 +1,24 @@
 # DQM4 Flat World & Monster Overlay
 
-A lightweight, standalone native C++ (`winhttp.dll`) mod for **DRAGON QUEST MONSTERS: The Withered World** (PC / Steam, Unreal Engine 5.6).
+A lightweight, standalone native C++ (`winhttp.dll`) mod for **DRAGON QUEST MONSTERS: The Withered World** (PC / Steam / Steam Deck, Unreal Engine 5.6).
 
-It combines two independently toggleable features inside a single drop-in DLL with a dark floating **two-tab in-game settings window (`F9`)**:
+It combines two independently toggleable features inside a single drop-in DLL with a unified in-process **Dear ImGui** overlay & two-tab live settings menu (**`F9`** on keyboard or **`L3 + RB`** on controller):
 1. **Flat World & Graphics Tweaks** — adjustable world curvature, curve edge fix, horizon fog opacity/distance, rim lighting, depth of field, FOV offset, full terrain detail (LOD 0), and live draw/shadow/monster spawn distance scaling.
-2. **Field Monster Info Overlay** — GPU-accelerated overhead cards above field monsters showing level, localized name, size, family icon & name, official rank (`G`–`X`), currently owned count (Main Party + Reserve + Monster Paddock), Monsterpedia status (`New` / `Seen` / `Recruited`), and spoiler-free Common & Rare drops (shown only once recruited).
+2. **Field Monster Info Overlay** — frame-synced overhead cards rendered directly inside the game's swapchain showing level, localized name, size, custom vector family icon & name, official rank (`G`–`X`), currently owned count (Main Party + Reserve + Monster Paddock), Monsterpedia status (`New` / `Seen` / `Recruited`), and spoiler-free Common & Rare drops (shown only once recruited).
 
-**Zero dependencies**: no UE4SS, no Mod Hub, no Lua runtime, and no game archives or save files modified. Coexists cleanly with `dsound.dll` mods such as *DQM4UltrawideFix*.
+**Zero external dependencies**: Dear ImGui and MinHook are statically compiled into the single `winhttp.dll` — no UE4SS, no Mod Hub, no Lua runtime, no extra files, and no game archives or save files modified. Works in **Exclusive Fullscreen**, **Borderless Windowed**, **Windowed**, and **Steam Deck Gaming Mode (Proton / VKD3D-Proton / DXVK)** across both **DirectX 12** and **DirectX 11**. Coexists cleanly with `dsound.dll` mods such as *DQM4UltrawideFix*.
 
 ---
 
 ## Features
+
+### Unified In-Process Renderer (D3D12 & D3D11)
+- **Single-Window Rendering**: hooks `IDXGISwapChain::Present` directly inside the game's render pipeline — zero separate OS windows, zero compositor latency, and full compatibility with **Exclusive Fullscreen** and **Steam Deck Gaming Mode (Gamescope)**.
+- **Full Gamepad & Mouse Support**:
+  - **`F9`** (keyboard) or **`L3 + RB`** (controller) toggles the live settings menu.
+  - Navigate with D-Pad / Left Stick, adjust sliders with **`A`** + Left/Right, switch tabs with **`LB` / `RB`**, and close with **`B`** or **`Esc`**.
+  - Cleanly isolates mouse, keyboard, and gamepad inputs while the menu is open so the game never reacts behind the UI.
+- **Zero Idle Cost**: when both the settings menu and monster overlay are hidden, the `Present` hook immediately passes through with zero GPU overhead.
 
 ### Tab 1 — Flat World & Graphics
 - **World Curvature (`0%`–`150%`, default `5%`)** & **Flat Distance Before Curve (`0.50x`–`3.00x`, default `2.50x`)**: flattens or tones down the rolling globe curvature, with `GetScalarParameterValue` / `GetVectorParameterValue` hooks so battles and cutscenes never corrupt curvature.
@@ -39,14 +47,14 @@ Default mod settings :
 - **Overhead Info Cards**:
   - **Level & Monster Name**
   - **Size Badge** (`S`/`L`, `P`/`G` in FR/IT/ES, `K`/`G` in DE — matching the game's localized icon)
-  - **Family Icon + Family Name** & **Official Rank (`G`–`X`)**
-  - **Owned Copy Counter**: language-independent box icon + `×N` badge showing how many copies you currently own across Main Party, Reserve, and Monster Paddock
-  - **Monsterpedia Status**: `★ New` (orange), `● Seen` (blue), or `✓ Recruited` (green)
+  - **Custom Vector Family Icon + Family Name** & **Official Rank (`G`–`X`)**
+  - **Owned Copy Counter**: language-independent vector box icon + `×N` badge showing how many copies you currently own across Main Party, Reserve, and Monster Paddock
+  - **Monsterpedia Status**: vector star `New` (orange), dot `Seen` (blue), or checkmark `Recruited` (green)
   - **Common & Rare Drops (Spoiler-Free)**: displayed only for monsters already recruited in your Monsterpedia (toggleable).
-- **Full 9-Language Native Localization**: automatically reads monster names, families, drops, and official UI labels (`Lv.`, `Rank`, `Common`, `Rare`) directly from the game's active language in memory (`JA`, `EN`, `FR`, `IT`, `DE`, `ES`, `ZH-TW`, `ZH-CN`, `KO`).
+- **Full 9-Language Native Localization**: automatically reads monster names, families, drops, and official UI labels (`Lv.`, `Rank`, `Common`, `Rare`) directly from the game's active language in memory (`JA`, `EN`, `FR`, `IT`, `DE`, `ES`, `ZH-TW`, `ZH-CN`, `KO`), with dynamic on-demand font glyph loading on both Windows and SteamOS/Linux.
 - **Customization**: **Compact Mode** (single-line pill), **Max Distance (`10m`–`100m`, default `40m`)**, and **UI Scale (`75%`–`150%`, default `100%`)**.
 - **Menu-Aware Auto-Hide**: automatically hides and ignores `LB` presses inside menus, map, battles, cutscenes, and the title screen (switching menu tabs with `LB` never toggles the overlay).
-- **100% GPU-Accelerated**: rendered via **DirectComposition + D3D11 + Direct2D 1.1** (zero GDI / CPU bitmap copies, zero idle overhead when hidden) with frame-synced adaptive smoothing and native `16:9` / `21:9` / `32:9` Ultrawide alignment.
+- **Zero-Desync Presentation**: drawn directly inside the game's `Present` frame with adaptive smoothing and native `16:10` (Steam Deck) / `16:9` / `21:9` / `32:9` Ultrawide alignment.
 
 Mod settings :  
 <img width="1197" height="943" alt="overlay-options" src="https://github.com/user-attachments/assets/98943680-2b43-4d18-b4e0-cb4a1247a45a" />  
@@ -66,9 +74,13 @@ Small overlay
    <Steam>\steamapps\common\DRAGON QUEST MONSTERS ４\DragonQuestMonsters4\Binaries\Win64\
    ```
 3. Copy `winhttp.dll` into that folder.
-   - `DQM4FlatWorld.ini` is optional: the mod runs out of the box with its built-in defaults and creates `DQM4FlatWorld.ini` automatically when you click **Save** in the `F9` menu.
-4. Launch the game in **Borderless Windowed** or **Windowed** mode *(required for the transparent Monster Overlay; Flat World graphics tweaks work in any display mode)*.
-5. Press **`F9`** at any time in-game to open/close the live configuration window (includes **Saved Settings**, **Mod Default**, and **Vanilla** one-click presets).
+   - `DQM4FlatWorld.ini` is optional: the mod runs out of the box with its built-in defaults and creates `DQM4FlatWorld.ini` automatically when you click **Save** in the settings menu.
+4. **Steam Deck / Linux (Proton) only**: in Steam → *Properties* → *Launch Options*, add:
+   ```text
+   WINEDLLOVERRIDES="winhttp=n,b" %command%
+   ```
+5. Launch the game in **any display mode** (Exclusive Fullscreen, Borderless Windowed, Windowed, or Steam Deck Gaming Mode).
+6. Press **`F9`** (keyboard) or **`L3 + RB`** (controller) at any time in-game to open/close the live configuration menu (includes **Saved Settings**, **Mod Default**, and **Vanilla** one-click presets).
 
 ### Uninstall
 Delete `winhttp.dll` (and optionally `DQM4FlatWorld.ini` / `DQM4FlatWorld.log`) from the `Win64` folder.
@@ -80,12 +92,12 @@ Delete `winhttp.dll` (and optionally `DQM4FlatWorld.ini` / `DQM4FlatWorld.log`) 
 Requires any x64 MSVC toolchain (`cl.exe`, `ml64.exe`, `link.exe`) + Windows 10/11 SDK (e.g. from an **x64 Native Tools Command Prompt**):
 
 ```cmd
-mkdir build
+mkdir build build\minhook build\imgui
 ml64 /nologo /c /Fo"build\winhttp_proxy.obj" winhttp_proxy.asm
-cl /nologo /c /O2 /MT /EHsc /W3 /std:c++17 /Fo"build\main.obj" main.cpp
-cl /nologo /c /O2 /MT /EHsc /W3 /std:c++17 /Fo"build\gui.obj" gui.cpp
-cl /nologo /c /O2 /MT /EHsc /W3 /std:c++17 /Fo"build\overlay.obj" overlay.cpp
-link /nologo /DLL /DEF:winhttp.def /OUT:"build\winhttp.dll" build\main.obj build\gui.obj build\overlay.obj build\winhttp_proxy.obj kernel32.lib user32.lib gdi32.lib comctl32.lib ole32.lib
+cl /nologo /c /MP /O2 /MT /DNDEBUG /W3 /Ithird_party\minhook /Fo"build\minhook\\" third_party\minhook\buffer.c third_party\minhook\hook.c third_party\minhook\trampoline.c third_party\minhook\hde\hde64.c
+cl /nologo /c /MP /O2 /MT /EHsc /DNDEBUG /W3 /std:c++17 /DIMGUI_IMPL_WIN32_DISABLE_GAMEPAD /Ithird_party\imgui /Ithird_party\imgui\backends /Fo"build\imgui\\" third_party\imgui\imgui.cpp third_party\imgui\imgui_draw.cpp third_party\imgui\imgui_tables.cpp third_party\imgui\imgui_widgets.cpp third_party\imgui\backends\imgui_impl_win32.cpp third_party\imgui\backends\imgui_impl_dx11.cpp third_party\imgui\backends\imgui_impl_dx12.cpp
+cl /nologo /c /MP /O2 /MT /EHsc /DNDEBUG /W3 /std:c++17 /Ithird_party\imgui /Ithird_party\imgui\backends /Ithird_party\minhook /Fo"build\\" main.cpp gui.cpp overlay.cpp render_hook.cpp
+link /nologo /DLL /DEF:winhttp.def /OUT:"build\winhttp.dll" build\main.obj build\gui.obj build\overlay.obj build\render_hook.obj build\winhttp_proxy.obj build\minhook\*.obj build\imgui\*.obj kernel32.lib user32.lib gdi32.lib ole32.lib dxgi.lib d3dcompiler.lib
 ```
 
 ---
@@ -95,8 +107,11 @@ link /nologo /DLL /DEF:winhttp.def /OUT:"build\winhttp.dll" build\main.obj build
 | File | Description |
 |---|---|
 | `main.cpp` | WinHTTP proxy loader, UE5 pattern scanner, inline detour engine, MPC/PostProcess/Camera/Spawner hooks, CVar & LOD/culling management, game-thread monster & localization reader, INI persistence |
-| `gui.h` / `gui.cpp` | Two-tab dark-themed Win32 live configuration window (`F9`) |
-| `overlay.h` / `overlay.cpp` | GPU-accelerated DirectComposition + D3D11 + Direct2D 1.1 overhead Monster Info Overlay renderer & XInput/keyboard trigger |
+| `render_hook.h` / `render_hook.cpp` | MinHook-powered DXGI (`Present` / `ResizeBuffers`), D3D12 (`ExecuteCommandLists`), D3D11, `WndProc`, and `XInputGetState` hooks; Dear ImGui lifecycle & multi-language dynamic font loader |
+| `gui.h` / `gui.cpp` | Unified in-process two-tab Dear ImGui live settings menu (`F9` / `L3 + RB`) with full mouse & gamepad navigation |
+| `overlay.h` / `overlay.cpp` | Frame-synced `ImDrawList` Field Monster Info Overlay renderer with custom vector family/storage/status icons & adaptive smoothing |
+| `third_party/imgui/` | [Dear ImGui](https://github.com/ocornut/imgui) (MIT License) — core + Win32 / DX11 / DX12 backends |
+| `third_party/minhook/` | [MinHook](https://github.com/TsudaKageyu/minhook) (BSD 2-Clause License) — x64 API detour library |
 | `winhttp_proxy.asm` | x64 MASM jump thunks forwarding all 92 `winhttp.dll` exports to `System32\winhttp.dll` |
 | `winhttp.def` | DLL export definition table matching Windows `winhttp.dll` |
 | `DQM4FlatWorld.ini` | Reference configuration file with default values and comments |
@@ -106,4 +121,5 @@ link /nologo /DLL /DEF:winhttp.def /OUT:"build\winhttp.dll" build\main.obj build
 ## Credits & Notes
 - Built and tested on the Steam PC release of *DRAGON QUEST MONSTERS: The Withered World* (UE 5.6).
 - Curve Edge Fix CVar set, `foliage.LODDistanceScale` camera-dithering note, `FogOpacity`/`GradientDistance` MID parameter names, and Monster Marathon actor/screen detection were informed by findings from [DQM4-GraphicsSettingsSuite](https://github.com/OneCritNick/DQM4-GraphicsSettingsSuite).
+- Uses [Dear ImGui](https://github.com/ocornut/imgui) (MIT) and [MinHook](https://github.com/TsudaKageyu/minhook) (BSD 2-Clause), statically linked into `winhttp.dll`.
 - Client-side visual/informational mod only; does not modify game archives or save files. Play offline while using mods.

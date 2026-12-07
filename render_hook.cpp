@@ -1,0 +1,1136 @@
+#define WIN32_LEAN_AND_MEAN
+#include "render_hook.h"
+#include "gui.h"
+#include "overlay.h"
+
+#include <dxgi1_4.h>
+#include <d3d11.h>
+#include <d3d12.h>
+#include <atomic>
+#include <mutex>
+#include <vector>
+#include <cmath>
+#include <cstring>
+
+#include "third_party/minhook/MinHook.h"
+#include "third_party/imgui/imgui.h"
+#include "third_party/imgui/backends/imgui_impl_win32.h"
+#include "third_party/imgui/backends/imgui_impl_dx11.h"
+#include "third_party/imgui/backends/imgui_impl_dx12.h"
+
+extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
+
+namespace {
+
+// Minimal XInput structs (zero xinput.lib link dependency)
+struct ModXInputGamepad {
+    WORD  wButtons;
+    BYTE  bLeftTrigger;
+    BYTE  bRightTrigger;
+    SHORT sThumbLX;
+    SHORT sThumbLY;
+    SHORT sThumbRX;
+    SHORT sThumbRY;
+};
+struct ModXInputState {
+    DWORD            dwPacketNumber;
+    ModXInputGamepad Gamepad;
+};
+using FnXInputGetState = DWORD(WINAPI*)(DWORD dwUserIndex, ModXInputState* pState);
+
+constexpr WORD kBtnDPadUp    = 0x0001;
+constexpr WORD kBtnDPadDown  = 0x0002;
+constexpr WORD kBtnDPadLeft  = 0x0004;
+constexpr WORD kBtnDPadRight = 0x0008;
+constexpr WORD kBtnStart     = 0x0010;
+constexpr WORD kBtnBack      = 0x0020;
+constexpr WORD kBtnL3        = 0x0040;
+constexpr WORD kBtnR3        = 0x0080;
+constexpr WORD kBtnLB        = 0x0100;
+constexpr WORD kBtnRB        = 0x0200;
+constexpr WORD kBtnA         = 0x1000;
+constexpr WORD kBtnB         = 0x2000;
+constexpr WORD kBtnX         = 0x4000;
+constexpr WORD kBtnY         = 0x8000;
+
+using FnPresent             = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT Flags);
+using FnResizeBuffers       = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain* pSwapChain, UINT BufferCount, UINT Width, UINT Height, DXGI_FORMAT NewFormat, UINT SwapChainFlags);
+using FnExecuteCommandLists = void(STDMETHODCALLTYPE*)(ID3D12CommandQueue* pQueue, UINT NumCommandLists, ID3D12CommandList* const* ppCommandLists);
+
+static FnRenderLog g_Log = nullptr;
+#define RLOG(...) do { if (g_Log) g_Log(__VA_ARGS__); } while (0)
+
+enum class RenderApi : int {
+    None = 0,
+    D3D12,
+    D3D11
+};
+
+static std::atomic<bool> g_ShuttingDown{ false };
+static std::atomic<bool> g_HooksInstalled{ false };
+static HANDLE g_InitThread = nullptr;
+
+// Original hooked pointers
+static FnPresent             g_OrigPresent = nullptr;
+static FnResizeBuffers       g_OrigResizeBuffers = nullptr;
+static FnExecuteCommandLists g_OrigExecuteCommandLists = nullptr;
+static FnXInputGetState      g_OrigXInputGetState = nullptr;
+static void*                 g_HookedXInputTarget = nullptr;
+
+// Active renderer state (render thread owns ImGui & GPU resources)
+static std::mutex       g_RenderMutex;
+static RenderApi        g_Api = RenderApi::None;
+static bool             g_ImGuiReady = false;
+static bool             g_RtvsDirty = false;
+static IDXGISwapChain*  g_ActiveSwapChain = nullptr;
+static HWND             g_GameHwnd = nullptr;
+static WNDPROC          g_OrigWndProc = nullptr;
+static ImFont*          g_FontRegular = nullptr;
+static ImFont*          g_FontBold = nullptr;
+static std::atomic<bool> g_GamepadMode{ false };
+
+// D3D12 state
+struct D3D12FrameContext {
+    ID3D12CommandAllocator*     CommandAllocator = nullptr;
+    ID3D12Resource*             BackBuffer = nullptr;
+    D3D12_CPU_DESCRIPTOR_HANDLE RtvHandle{};
+    UINT64                      FenceValue = 0;
+};
+static constexpr UINT kMaxBuffers = 8;
+static constexpr UINT kSrvHeapSize = 64;
+
+static std::atomic<ID3D12Device*>       g_CapturedD3D12Device{ nullptr };
+static std::atomic<ID3D12CommandQueue*> g_CapturedD3D12Queue{ nullptr };
+static ID3D12Device*               g_D3D12Device = nullptr;
+static ID3D12CommandQueue*         g_D3D12Queue = nullptr;
+static ID3D12DescriptorHeap*       g_D3D12RtvHeap = nullptr;
+static ID3D12DescriptorHeap*       g_D3D12SrvHeap = nullptr;
+static ID3D12GraphicsCommandList*  g_D3D12CmdList = nullptr;
+static ID3D12Fence*                g_D3D12Fence = nullptr;
+static HANDLE                      g_D3D12FenceEvent = nullptr;
+static UINT64                      g_D3D12FenceValue = 0;
+static UINT                        g_D3D12BufferCount = 0;
+static UINT                        g_D3D12RtvInc = 0;
+static UINT                        g_D3D12SrvInc = 0;
+static DXGI_FORMAT                 g_D3D12RtvFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
+static D3D12FrameContext           g_D3D12Frames[kMaxBuffers]{};
+static std::mutex                  g_SrvAllocMutex;
+static uint64_t                    g_SrvUsedMask = 0;
+
+// D3D11 state
+static ID3D11Device*           g_D3D11Device = nullptr;
+static ID3D11DeviceContext*    g_D3D11Context = nullptr;
+static ID3D11RenderTargetView* g_D3D11Rtv = nullptr;
+
+// XInput shared state
+static std::mutex       g_XInputMutex;
+static ModXInputGamepad g_LatestGamepad{};
+static ULONGLONG        g_LatestGamepadTick = 0;
+static thread_local bool g_InOurXInputPoll = false;
+static bool             g_PrevMenuCombo = false;
+static bool             g_PrevPadLB = false;
+static bool             g_PrevPadRB = false;
+
+// Frame timing
+static LARGE_INTEGER g_QpcFreq{};
+static LARGE_INTEGER g_LastPresentQpc{};
+static bool          g_QpcInit = false;
+
+// =============================================================================
+// SRV Descriptor Heap Allocator for Dear ImGui 1.93+ Dynamic Font Atlas (DX12)
+// =============================================================================
+static void SrvDescriptorAlloc(
+    ImGui_ImplDX12_InitInfo* /*info*/,
+    D3D12_CPU_DESCRIPTOR_HANDLE* outCpu,
+    D3D12_GPU_DESCRIPTOR_HANDLE* outGpu)
+{
+    std::lock_guard<std::mutex> lk(g_SrvAllocMutex);
+    UINT idx = 0;
+    for (UINT i = 0; i < kSrvHeapSize; ++i) {
+        if ((g_SrvUsedMask & (1ULL << i)) == 0) {
+            g_SrvUsedMask |= (1ULL << i);
+            idx = i;
+            break;
+        }
+    }
+    D3D12_CPU_DESCRIPTOR_HANDLE cpu = g_D3D12SrvHeap->GetCPUDescriptorHandleForHeapStart();
+    D3D12_GPU_DESCRIPTOR_HANDLE gpu = g_D3D12SrvHeap->GetGPUDescriptorHandleForHeapStart();
+    cpu.ptr += static_cast<SIZE_T>(idx) * g_D3D12SrvInc;
+    gpu.ptr += static_cast<UINT64>(idx) * g_D3D12SrvInc;
+    *outCpu = cpu;
+    *outGpu = gpu;
+}
+
+static void SrvDescriptorFree(
+    ImGui_ImplDX12_InitInfo* /*info*/,
+    D3D12_CPU_DESCRIPTOR_HANDLE cpu,
+    D3D12_GPU_DESCRIPTOR_HANDLE /*gpu*/)
+{
+    std::lock_guard<std::mutex> lk(g_SrvAllocMutex);
+    if (!g_D3D12SrvHeap || g_D3D12SrvInc == 0) return;
+    D3D12_CPU_DESCRIPTOR_HANDLE base = g_D3D12SrvHeap->GetCPUDescriptorHandleForHeapStart();
+    if (cpu.ptr >= base.ptr) {
+        UINT idx = static_cast<UINT>((cpu.ptr - base.ptr) / g_D3D12SrvInc);
+        if (idx < kSrvHeapSize) {
+            g_SrvUsedMask &= ~(1ULL << idx);
+        }
+    }
+}
+
+// =============================================================================
+// Multi-Language Font Loading (Windows + SteamOS / Proton)
+// ImGui 1.93+ loads glyphs dynamically on demand (zero boot freeze, low VRAM)
+// =============================================================================
+static bool FileExistsA(const char* path) {
+    DWORD attr = GetFileAttributesA(path);
+    return (attr != INVALID_FILE_ATTRIBUTES) && ((attr & FILE_ATTRIBUTE_DIRECTORY) == 0);
+}
+
+static ImFont* LoadFontFamilyWithFallbacks(const char* const* basePaths, const char* const* cjkPaths, float defaultSize) {
+    ImGuiIO& io = ImGui::GetIO();
+    ImFont* font = nullptr;
+
+    for (int i = 0; basePaths[i] != nullptr; ++i) {
+        if (FileExistsA(basePaths[i])) {
+            ImFontConfig cfg{};
+            cfg.OversampleH = 2;
+            cfg.OversampleV = 2;
+            font = io.Fonts->AddFontFromFileTTF(basePaths[i], defaultSize, &cfg);
+            if (font) {
+                RLOG("ImGui loaded base font: %s", basePaths[i]);
+                break;
+            }
+        }
+    }
+
+    if (!font) {
+        font = io.Fonts->AddFontDefault();
+        RLOG("ImGui using built-in default font fallback");
+    }
+
+    // Merge CJK fallbacks (Japanese, Simplified/Traditional Chinese, Korean) for Windows & SteamOS/Proton
+    for (int i = 0; cjkPaths[i] != nullptr; ++i) {
+        if (FileExistsA(cjkPaths[i])) {
+            ImFontConfig mergeCfg{};
+            mergeCfg.MergeMode = true;
+            mergeCfg.OversampleH = 1;
+            mergeCfg.OversampleV = 1;
+            if (io.Fonts->AddFontFromFileTTF(cjkPaths[i], defaultSize, &mergeCfg)) {
+                RLOG("ImGui merged CJK font: %s", cjkPaths[i]);
+            }
+        }
+    }
+    return font;
+}
+
+static void SetupImGuiStyleAndFonts() {
+    ImGuiIO& io = ImGui::GetIO();
+    io.IniFilename = nullptr; // Do not create imgui.ini in game directory
+    io.LogFilename = nullptr;
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
+    io.BackendFlags |= ImGuiBackendFlags_HasGamepad;
+
+    static const char* kRegBase[] = {
+        "C:\\Windows\\Fonts\\segoeui.ttf",
+        "C:\\Windows\\Fonts\\arial.ttf",
+        "Z:\\usr\\share\\fonts\\noto\\NotoSans-Regular.ttf",
+        "Z:\\usr\\share\\fonts\\truetype\\noto\\NotoSans-Regular.ttf",
+        "Z:\\usr\\share\\fonts\\truetype\\dejavu\\DejaVuSans.ttf",
+        "Z:\\usr\\share\\fonts\\TTF\\DejaVuSans.ttf",
+        "Z:\\usr\\share\\fonts\\liberation\\LiberationSans-Regular.ttf",
+        nullptr
+    };
+    static const char* kRegCjk[] = {
+        "C:\\Windows\\Fonts\\YuGothM.ttc",
+        "C:\\Windows\\Fonts\\meiryo.ttc",
+        "C:\\Windows\\Fonts\\msyh.ttc",
+        "C:\\Windows\\Fonts\\msjh.ttc",
+        "C:\\Windows\\Fonts\\malgun.ttf",
+        "Z:\\usr\\share\\fonts\\noto-cjk\\NotoSansCJK-Regular.ttc",
+        "Z:\\usr\\share\\fonts\\opentype\\noto\\NotoSansCJK-Regular.ttc",
+        "Z:\\usr\\share\\fonts\\noto\\NotoSansCJK-Regular.ttc",
+        nullptr
+    };
+    static const char* kBoldBase[] = {
+        "C:\\Windows\\Fonts\\segoeuib.ttf",
+        "C:\\Windows\\Fonts\\arialbd.ttf",
+        "Z:\\usr\\share\\fonts\\noto\\NotoSans-Bold.ttf",
+        "Z:\\usr\\share\\fonts\\truetype\\noto\\NotoSans-Bold.ttf",
+        "Z:\\usr\\share\\fonts\\truetype\\dejavu\\DejaVuSans-Bold.ttf",
+        "Z:\\usr\\share\\fonts\\TTF\\DejaVuSans-Bold.ttf",
+        "Z:\\usr\\share\\fonts\\liberation\\LiberationSans-Bold.ttf",
+        nullptr
+    };
+    static const char* kBoldCjk[] = {
+        "C:\\Windows\\Fonts\\YuGothB.ttc",
+        "C:\\Windows\\Fonts\\meiryob.ttc",
+        "C:\\Windows\\Fonts\\msyhbd.ttc",
+        "C:\\Windows\\Fonts\\msjhbd.ttc",
+        "C:\\Windows\\Fonts\\malgunbd.ttf",
+        "Z:\\usr\\share\\fonts\\noto-cjk\\NotoSansCJK-Bold.ttc",
+        "Z:\\usr\\share\\fonts\\opentype\\noto\\NotoSansCJK-Bold.ttc",
+        "Z:\\usr\\share\\fonts\\noto-cjk\\NotoSansCJK-Regular.ttc",
+        nullptr
+    };
+
+    g_FontRegular = LoadFontFamilyWithFallbacks(kRegBase,  kRegCjk,  16.0f);
+    g_FontBold    = LoadFontFamilyWithFallbacks(kBoldBase, kBoldCjk, 16.0f);
+
+    // Sleek dark modern theme matching our previous DQM4 Flat World settings window
+    ImGui::StyleColorsDark();
+    ImGuiStyle& st = ImGui::GetStyle();
+    st.WindowRounding    = 8.0f;
+    st.ChildRounding     = 6.0f;
+    st.FrameRounding     = 5.0f;
+    st.PopupRounding     = 6.0f;
+    st.ScrollbarRounding = 6.0f;
+    st.GrabRounding      = 5.0f;
+    st.TabRounding       = 5.0f;
+    st.WindowBorderSize  = 1.2f;
+    st.FrameBorderSize   = 0.0f;
+    st.WindowPadding     = ImVec2(16.0f, 14.0f);
+    st.FramePadding      = ImVec2(8.0f, 5.0f);
+    st.ItemSpacing       = ImVec2(8.0f, 7.0f);
+
+    ImVec4* c = st.Colors;
+    c[ImGuiCol_WindowBg]             = ImVec4(0.10f, 0.11f, 0.14f, 0.94f);
+    c[ImGuiCol_Border]               = ImVec4(0.32f, 0.38f, 0.48f, 0.65f);
+    c[ImGuiCol_TitleBg]              = ImVec4(0.08f, 0.09f, 0.12f, 0.98f);
+    c[ImGuiCol_TitleBgActive]        = ImVec4(0.12f, 0.15f, 0.21f, 0.98f);
+    c[ImGuiCol_FrameBg]              = ImVec4(0.17f, 0.19f, 0.24f, 1.00f);
+    c[ImGuiCol_FrameBgHovered]       = ImVec4(0.22f, 0.26f, 0.34f, 1.00f);
+    c[ImGuiCol_FrameBgActive]        = ImVec4(0.26f, 0.32f, 0.42f, 1.00f);
+    c[ImGuiCol_CheckMark]            = ImVec4(0.42f, 0.84f, 0.58f, 1.00f);
+    c[ImGuiCol_SliderGrab]           = ImVec4(0.34f, 0.64f, 0.96f, 1.00f);
+    c[ImGuiCol_SliderGrabActive]     = ImVec4(0.46f, 0.76f, 1.00f, 1.00f);
+    c[ImGuiCol_Button]               = ImVec4(0.20f, 0.24f, 0.31f, 1.00f);
+    c[ImGuiCol_ButtonHovered]        = ImVec4(0.28f, 0.35f, 0.47f, 1.00f);
+    c[ImGuiCol_ButtonActive]         = ImVec4(0.24f, 0.52f, 0.78f, 1.00f);
+    c[ImGuiCol_Header]               = ImVec4(0.24f, 0.42f, 0.64f, 0.80f);
+    c[ImGuiCol_HeaderHovered]        = ImVec4(0.30f, 0.50f, 0.76f, 0.90f);
+    c[ImGuiCol_HeaderActive]         = ImVec4(0.34f, 0.56f, 0.84f, 1.00f);
+    c[ImGuiCol_Tab]                  = ImVec4(0.16f, 0.19f, 0.25f, 1.00f);
+    c[ImGuiCol_TabHovered]           = ImVec4(0.28f, 0.46f, 0.70f, 0.95f);
+    c[ImGuiCol_TabSelected]          = ImVec4(0.24f, 0.48f, 0.76f, 1.00f);
+    c[ImGuiCol_NavHighlight]         = ImVec4(0.44f, 0.82f, 1.00f, 1.00f);
+    c[ImGuiCol_Separator]            = ImVec4(0.30f, 0.35f, 0.44f, 0.55f);
+}
+
+// =============================================================================
+// XInput Hook (L3+RB Menu Toggle, LB Overlay Trigger, & Gamepad Isolation)
+// =============================================================================
+static DWORD WINAPI HookXInputGetState(DWORD dwUserIndex, ModXInputState* pState) {
+    if (!g_OrigXInputGetState) return ERROR_DEVICE_NOT_CONNECTED;
+    DWORD res = g_OrigXInputGetState(dwUserIndex, pState);
+    if (g_InOurXInputPoll) return res;
+
+    if (res == ERROR_SUCCESS && pState && dwUserIndex == 0) {
+        {
+            std::lock_guard<std::mutex> lk(g_XInputMutex);
+            g_LatestGamepad = pState->Gamepad;
+            g_LatestGamepadTick = GetTickCount64();
+        }
+        if (IsSettingsMenuOpen()) {
+            // Isolate controller inputs so the game never moves or opens menus behind our UI
+            memset(&pState->Gamepad, 0, sizeof(ModXInputGamepad));
+        }
+    }
+    return res;
+}
+
+static void TryInstallXInputHook() {
+    if (g_HookedXInputTarget) return;
+    static const wchar_t* kXInputDlls[] = { L"xinput1_4.dll", L"xinput1_3.dll", L"xinput9_1_0.dll" };
+    for (const wchar_t* dll : kXInputDlls) {
+        HMODULE hMod = GetModuleHandleW(dll);
+        if (!hMod) continue;
+        void* fn = reinterpret_cast<void*>(GetProcAddress(hMod, "XInputGetState"));
+        if (!fn) continue;
+        if (MH_CreateHook(fn, reinterpret_cast<void*>(&HookXInputGetState), reinterpret_cast<void**>(&g_OrigXInputGetState)) == MH_OK) {
+            if (MH_EnableHook(fn) == MH_OK) {
+                g_HookedXInputTarget = fn;
+                RLOG("Hooked XInputGetState (%ls) for gamepad menu & Steam Deck support", dll);
+                return;
+            }
+        }
+    }
+}
+
+static bool ReadCurrentGamepadState(ModXInputGamepad& outPad) {
+    memset(&outPad, 0, sizeof(outPad));
+    ULONGLONG now = GetTickCount64();
+    {
+        std::lock_guard<std::mutex> lk(g_XInputMutex);
+        if (g_LatestGamepadTick != 0 && (now - g_LatestGamepadTick) <= 100) {
+            outPad = g_LatestGamepad;
+            return true;
+        }
+    }
+    // Fallback direct poll if the game didn't poll XInput on this frame (e.g. pause/title)
+    if (g_OrigXInputGetState) {
+        g_InOurXInputPoll = true;
+        ModXInputState st{};
+        DWORD r = g_OrigXInputGetState(0, &st);
+        g_InOurXInputPoll = false;
+        if (r == ERROR_SUCCESS) {
+            outPad = st.Gamepad;
+            return true;
+        }
+    }
+    return false;
+}
+
+static float NormalizeStick(SHORT val, int deadzone) {
+    int v = static_cast<int>(val);
+    if (v > deadzone)  return static_cast<float>(v - deadzone) / static_cast<float>(32767 - deadzone);
+    if (v < -deadzone) return static_cast<float>(v + deadzone) / static_cast<float>(32768 - deadzone);
+    return 0.0f;
+}
+
+static void FeedGamepadToImGui(const ModXInputGamepad& pad) {
+    ImGuiIO& io = ImGui::GetIO();
+    const WORD b = pad.wButtons;
+
+    if (b != 0 || abs(pad.sThumbLX) > 10000 || abs(pad.sThumbLY) > 10000) {
+        g_GamepadMode.store(true, std::memory_order_relaxed);
+    }
+
+    io.AddKeyEvent(ImGuiKey_GamepadDpadUp,    (b & kBtnDPadUp) != 0);
+    io.AddKeyEvent(ImGuiKey_GamepadDpadDown,  (b & kBtnDPadDown) != 0);
+    io.AddKeyEvent(ImGuiKey_GamepadDpadLeft,  (b & kBtnDPadLeft) != 0);
+    io.AddKeyEvent(ImGuiKey_GamepadDpadRight, (b & kBtnDPadRight) != 0);
+    io.AddKeyEvent(ImGuiKey_GamepadFaceDown,  (b & kBtnA) != 0);
+    io.AddKeyEvent(ImGuiKey_GamepadFaceRight, (b & kBtnB) != 0);
+    io.AddKeyEvent(ImGuiKey_GamepadFaceLeft,  (b & kBtnX) != 0);
+    io.AddKeyEvent(ImGuiKey_GamepadFaceUp,    (b & kBtnY) != 0);
+    io.AddKeyEvent(ImGuiKey_GamepadL1,        (b & kBtnLB) != 0);
+    io.AddKeyEvent(ImGuiKey_GamepadR1,        (b & kBtnRB) != 0);
+    io.AddKeyEvent(ImGuiKey_GamepadStart,     (b & kBtnStart) != 0);
+    io.AddKeyEvent(ImGuiKey_GamepadBack,      (b & kBtnBack) != 0);
+
+    const float lx = NormalizeStick(pad.sThumbLX, 7849);
+    const float ly = NormalizeStick(pad.sThumbLY, 7849);
+    io.AddKeyAnalogEvent(ImGuiKey_GamepadLStickLeft,  lx < -0.01f, lx < 0.0f ? -lx : 0.0f);
+    io.AddKeyAnalogEvent(ImGuiKey_GamepadLStickRight, lx >  0.01f, lx > 0.0f ?  lx : 0.0f);
+    io.AddKeyAnalogEvent(ImGuiKey_GamepadLStickUp,    ly >  0.01f, ly > 0.0f ?  ly : 0.0f);
+    io.AddKeyAnalogEvent(ImGuiKey_GamepadLStickDown,  ly < -0.01f, ly < 0.0f ? -ly : 0.0f);
+}
+
+// =============================================================================
+// Subclassed Game WndProc (F9 toggle, Escape close, & Mouse/Key Isolation)
+// =============================================================================
+static LRESULT CALLBACK HookGameWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_KEYDOWN && wp == VK_F9 && ((lp & (1LL << 30)) == 0)) {
+        g_GamepadMode.store(false, std::memory_order_relaxed);
+        ToggleSettingsMenu();
+        return 0;
+    }
+
+    if (IsSettingsMenuOpen()) {
+        if (msg == WM_KEYDOWN && wp == VK_ESCAPE && ((lp & (1LL << 30)) == 0)) {
+            CloseSettingsMenu(true);
+            return 0;
+        }
+        if (msg == WM_MOUSEMOVE || msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MOUSEWHEEL) {
+            g_GamepadMode.store(false, std::memory_order_relaxed);
+        }
+
+        if (g_ImGuiReady) {
+            ImGui_ImplWin32_WndProcHandler(hWnd, msg, wp, lp);
+        }
+
+        if (msg == WM_SETCURSOR) {
+            SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(32512)));
+            return TRUE;
+        }
+
+        // Eat mouse, raw input, and keyboard messages while settings menu is open
+        switch (msg) {
+        case WM_MOUSEMOVE:
+        case WM_LBUTTONDOWN:
+        case WM_LBUTTONUP:
+        case WM_LBUTTONDBLCLK:
+        case WM_RBUTTONDOWN:
+        case WM_RBUTTONUP:
+        case WM_RBUTTONDBLCLK:
+        case WM_MBUTTONDOWN:
+        case WM_MBUTTONUP:
+        case WM_MBUTTONDBLCLK:
+        case WM_XBUTTONDOWN:
+        case WM_XBUTTONUP:
+        case WM_MOUSEWHEEL:
+        case WM_MOUSEHWHEEL:
+        case WM_INPUT:
+        case WM_KEYDOWN:
+        case WM_KEYUP:
+        case WM_SYSKEYDOWN:
+        case WM_SYSKEYUP:
+        case WM_CHAR:
+            return 0;
+        default:
+            break;
+        }
+    }
+
+    return CallWindowProcW(g_OrigWndProc, hWnd, msg, wp, lp);
+}
+
+static void AttachWndProc(HWND hwnd) {
+    if (!hwnd || g_OrigWndProc) return;
+    g_GameHwnd = hwnd;
+    g_OrigWndProc = reinterpret_cast<WNDPROC>(
+        SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(HookGameWndProc)));
+    RLOG("Attached WndProc hook to game window 0x%p", hwnd);
+}
+
+static void DetachWndProc() {
+    if (g_GameHwnd && g_OrigWndProc && IsWindow(g_GameHwnd)) {
+        SetWindowLongPtrW(g_GameHwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(g_OrigWndProc));
+    }
+    g_OrigWndProc = nullptr;
+}
+
+// =============================================================================
+// D3D12 Helpers
+// =============================================================================
+static void WaitForD3D12GpuIdle() {
+    if (!g_D3D12Queue || !g_D3D12Fence || !g_D3D12FenceEvent) return;
+    const UINT64 target = ++g_D3D12FenceValue;
+    if (SUCCEEDED(g_D3D12Queue->Signal(g_D3D12Fence, target))) {
+        if (g_D3D12Fence->GetCompletedValue() < target) {
+            g_D3D12Fence->SetEventOnCompletion(target, g_D3D12FenceEvent);
+            WaitForSingleObject(g_D3D12FenceEvent, 2000);
+        }
+    }
+}
+
+static void ReleaseD3D12BackBuffers() {
+    for (UINT i = 0; i < kMaxBuffers; ++i) {
+        if (g_D3D12Frames[i].BackBuffer) {
+            g_D3D12Frames[i].BackBuffer->Release();
+            g_D3D12Frames[i].BackBuffer = nullptr;
+        }
+    }
+}
+
+static bool CreateD3D12BackBuffers(IDXGISwapChain* pSwapChain) {
+    DXGI_SWAP_CHAIN_DESC sd{};
+    if (FAILED(pSwapChain->GetDesc(&sd))) return false;
+    UINT count = sd.BufferCount;
+    if (count < 2) count = 2;
+    if (count > kMaxBuffers) count = kMaxBuffers;
+    g_D3D12BufferCount = count;
+
+    D3D12_CPU_DESCRIPTOR_HANDLE rtvHandle = g_D3D12RtvHeap->GetCPUDescriptorHandleForHeapStart();
+    for (UINT i = 0; i < count; ++i) {
+        ID3D12Resource* bb = nullptr;
+        if (FAILED(pSwapChain->GetBuffer(i, IID_PPV_ARGS(&bb))) || !bb) {
+            ReleaseD3D12BackBuffers();
+            return false;
+        }
+        if (i == 0) {
+            g_D3D12RtvFormat = bb->GetDesc().Format;
+        }
+        g_D3D12Device->CreateRenderTargetView(bb, nullptr, rtvHandle);
+        g_D3D12Frames[i].BackBuffer = bb;
+        g_D3D12Frames[i].RtvHandle  = rtvHandle;
+        rtvHandle.ptr += g_D3D12RtvInc;
+    }
+    g_RtvsDirty = false;
+    return true;
+}
+
+static bool InitD3D12Renderer(IDXGISwapChain* pSwapChain, ID3D12Device* dev, ID3D12CommandQueue* queue) {
+    DXGI_SWAP_CHAIN_DESC sd{};
+    if (FAILED(pSwapChain->GetDesc(&sd)) || !sd.OutputWindow) return false;
+
+    g_D3D12Device = dev;
+    g_D3D12Device->AddRef();
+    g_D3D12Queue = queue;
+    g_D3D12Queue->AddRef();
+
+    g_D3D12BufferCount = sd.BufferCount;
+    if (g_D3D12BufferCount < 2) g_D3D12BufferCount = 2;
+    if (g_D3D12BufferCount > kMaxBuffers) g_D3D12BufferCount = kMaxBuffers;
+
+    // RTV descriptor heap
+    D3D12_DESCRIPTOR_HEAP_DESC rtvDesc{};
+    rtvDesc.Type           = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+    rtvDesc.NumDescriptors = kMaxBuffers;
+    rtvDesc.Flags          = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
+    if (FAILED(g_D3D12Device->CreateDescriptorHeap(&rtvDesc, IID_PPV_ARGS(&g_D3D12RtvHeap)))) return false;
+    g_D3D12RtvInc = g_D3D12Device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+
+    // Shader-visible SRV descriptor heap (for ImGui 1.93+ dynamic font textures)
+    D3D12_DESCRIPTOR_HEAP_DESC srvDesc{};
+    srvDesc.Type           = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    srvDesc.NumDescriptors = kSrvHeapSize;
+    srvDesc.Flags          = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    if (FAILED(g_D3D12Device->CreateDescriptorHeap(&srvDesc, IID_PPV_ARGS(&g_D3D12SrvHeap)))) return false;
+    g_D3D12SrvInc = g_D3D12Device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    g_SrvUsedMask = 0;
+
+    // Per-frame command allocators
+    for (UINT i = 0; i < kMaxBuffers; ++i) {
+        if (FAILED(g_D3D12Device->CreateCommandAllocator(
+                D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&g_D3D12Frames[i].CommandAllocator)))) {
+            return false;
+        }
+        g_D3D12Frames[i].FenceValue = 0;
+    }
+
+    if (FAILED(g_D3D12Device->CreateCommandList(
+            0, D3D12_COMMAND_LIST_TYPE_DIRECT, g_D3D12Frames[0].CommandAllocator, nullptr,
+            IID_PPV_ARGS(&g_D3D12CmdList)))) {
+        return false;
+    }
+    g_D3D12CmdList->Close();
+
+    if (FAILED(g_D3D12Device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_D3D12Fence)))) return false;
+    g_D3D12FenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    g_D3D12FenceValue = 0;
+
+    if (!CreateD3D12BackBuffers(pSwapChain)) return false;
+
+    IMGUI_CHECKVERSION();
+    ImGui::CreateContext();
+    SetupImGuiStyleAndFonts();
+
+    if (!ImGui_ImplWin32_Init(sd.OutputWindow)) return false;
+
+    ImGui_ImplDX12_InitInfo initInfo{};
+    initInfo.Device               = g_D3D12Device;
+    initInfo.CommandQueue         = g_D3D12Queue;
+    initInfo.NumFramesInFlight    = static_cast<int>(g_D3D12BufferCount);
+    initInfo.RTVFormat            = g_D3D12RtvFormat;
+    initInfo.DSVFormat            = DXGI_FORMAT_UNKNOWN;
+    initInfo.SrvDescriptorHeap    = g_D3D12SrvHeap;
+    initInfo.SrvDescriptorAllocFn = SrvDescriptorAlloc;
+    initInfo.SrvDescriptorFreeFn  = SrvDescriptorFree;
+    if (!ImGui_ImplDX12_Init(&initInfo)) return false;
+
+    AttachWndProc(sd.OutputWindow);
+    g_ActiveSwapChain = pSwapChain;
+    g_Api = RenderApi::D3D12;
+    g_ImGuiReady = true;
+    RLOG("ImGui D3D12 renderer initialized (Buffers=%u, Format=%d, %ux%u)",
+        g_D3D12BufferCount, static_cast<int>(g_D3D12RtvFormat), sd.BufferDesc.Width, sd.BufferDesc.Height);
+    return true;
+}
+
+// =============================================================================
+// D3D11 Helpers (-dx11 / DXVK fallback)
+// =============================================================================
+static bool CreateD3D11Rtv(IDXGISwapChain* pSwapChain) {
+    if (g_D3D11Rtv) { g_D3D11Rtv->Release(); g_D3D11Rtv = nullptr; }
+    ID3D11Texture2D* bb = nullptr;
+    if (FAILED(pSwapChain->GetBuffer(0, IID_PPV_ARGS(&bb))) || !bb) return false;
+    HRESULT hr = g_D3D11Device->CreateRenderTargetView(bb, nullptr, &g_D3D11Rtv);
+    bb->Release();
+    g_RtvsDirty = FAILED(hr);
+    return SUCCEEDED(hr);
+}
+
+static bool InitD3D11Renderer(IDXGISwapChain* pSwapChain, ID3D11Device* dev) {
+    DXGI_SWAP_CHAIN_DESC sd{};
+    if (FAILED(pSwapChain->GetDesc(&sd)) || !sd.OutputWindow) return false;
+
+    g_D3D11Device = dev;
+    g_D3D11Device->AddRef();
+    g_D3D11Device->GetImmediateContext(&g_D3D11Context);
+    if (!g_D3D11Context || !CreateD3D11Rtv(pSwapChain)) return false;
+
+    IMGUI_CHECKVERSION();
+    ImGui::CreateContext();
+    SetupImGuiStyleAndFonts();
+
+    if (!ImGui_ImplWin32_Init(sd.OutputWindow)) return false;
+    if (!ImGui_ImplDX11_Init(g_D3D11Device, g_D3D11Context)) return false;
+
+    AttachWndProc(sd.OutputWindow);
+    g_ActiveSwapChain = pSwapChain;
+    g_Api = RenderApi::D3D11;
+    g_ImGuiReady = true;
+    RLOG("ImGui D3D11 renderer initialized (%ux%u)", sd.BufferDesc.Width, sd.BufferDesc.Height);
+    return true;
+}
+
+// =============================================================================
+// Hooked DXGI / D3D12 Entry Points
+// =============================================================================
+static void STDMETHODCALLTYPE HookExecuteCommandLists(
+    ID3D12CommandQueue* pQueue,
+    UINT NumCommandLists,
+    ID3D12CommandList* const* ppCommandLists)
+{
+    if (!g_ShuttingDown.load(std::memory_order_relaxed)) {
+        ID3D12Device* wantedDev = g_CapturedD3D12Device.load(std::memory_order_relaxed);
+        if (wantedDev && !g_CapturedD3D12Queue.load(std::memory_order_relaxed) && pQueue) {
+            if (pQueue->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT) {
+                ID3D12Device* qDev = nullptr;
+                if (SUCCEEDED(pQueue->GetDevice(IID_PPV_ARGS(&qDev))) && qDev) {
+                    if (qDev == wantedDev) {
+                        ID3D12CommandQueue* expected = nullptr;
+                        if (g_CapturedD3D12Queue.compare_exchange_strong(expected, pQueue)) {
+                            pQueue->AddRef();
+                        }
+                    }
+                    qDev->Release();
+                }
+            }
+        }
+    }
+    g_OrigExecuteCommandLists(pQueue, NumCommandLists, ppCommandLists);
+}
+
+static HRESULT STDMETHODCALLTYPE HookResizeBuffers(
+    IDXGISwapChain* pSwapChain,
+    UINT BufferCount,
+    UINT Width,
+    UINT Height,
+    DXGI_FORMAT NewFormat,
+    UINT SwapChainFlags)
+{
+    std::lock_guard<std::mutex> lk(g_RenderMutex);
+    if (g_ImGuiReady && pSwapChain == g_ActiveSwapChain) {
+        if (g_Api == RenderApi::D3D12) {
+            WaitForD3D12GpuIdle();
+            ReleaseD3D12BackBuffers();
+            g_RtvsDirty = true;
+        } else if (g_Api == RenderApi::D3D11) {
+            if (g_D3D11Rtv) { g_D3D11Rtv->Release(); g_D3D11Rtv = nullptr; }
+            g_RtvsDirty = true;
+        }
+    }
+    return g_OrigResizeBuffers(pSwapChain, BufferCount, Width, Height, NewFormat, SwapChainFlags);
+}
+
+static HRESULT STDMETHODCALLTYPE HookPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT Flags) {
+    if (g_ShuttingDown.load(std::memory_order_relaxed) || !pSwapChain || (Flags & DXGI_PRESENT_TEST)) {
+        return g_OrigPresent(pSwapChain, SyncInterval, Flags);
+    }
+
+    std::lock_guard<std::mutex> lk(g_RenderMutex);
+
+    // Lazily hook XInput once UE5 delay-loads xinput1_4.dll
+    if (!g_HookedXInputTarget) {
+        TryInstallXInputHook();
+    }
+
+    // One-time initialization on the main game swapchain
+    if (!g_ImGuiReady) {
+        DXGI_SWAP_CHAIN_DESC sd{};
+        if (SUCCEEDED(pSwapChain->GetDesc(&sd)) && sd.OutputWindow &&
+            sd.BufferDesc.Width >= 640 && sd.BufferDesc.Height >= 360) {
+            ID3D12Device* dev12 = nullptr;
+            if (SUCCEEDED(pSwapChain->GetDevice(IID_PPV_ARGS(&dev12))) && dev12) {
+                if (!g_CapturedD3D12Device.load(std::memory_order_relaxed)) {
+                    g_CapturedD3D12Device.store(dev12, std::memory_order_relaxed);
+                }
+                ID3D12CommandQueue* q = g_CapturedD3D12Queue.load(std::memory_order_relaxed);
+                if (q) {
+                    InitD3D12Renderer(pSwapChain, dev12, q);
+                }
+                dev12->Release();
+            } else {
+                ID3D11Device* dev11 = nullptr;
+                if (SUCCEEDED(pSwapChain->GetDevice(IID_PPV_ARGS(&dev11))) && dev11) {
+                    InitD3D11Renderer(pSwapChain, dev11);
+                    dev11->Release();
+                }
+            }
+        }
+        return g_OrigPresent(pSwapChain, SyncInterval, Flags);
+    }
+
+    if (pSwapChain != g_ActiveSwapChain) {
+        return g_OrigPresent(pSwapChain, SyncInterval, Flags);
+    }
+
+    // Handle post-ResizeBuffers RTV recreation
+    if (g_RtvsDirty) {
+        if (g_Api == RenderApi::D3D12) {
+            const DXGI_FORMAT prevFmt = g_D3D12RtvFormat;
+            if (!CreateD3D12BackBuffers(pSwapChain)) {
+                return g_OrigPresent(pSwapChain, SyncInterval, Flags);
+            }
+            if (g_D3D12RtvFormat != prevFmt) {
+                ImGui_ImplDX12_Shutdown();
+                ImGui_ImplDX12_InitInfo initInfo{};
+                initInfo.Device               = g_D3D12Device;
+                initInfo.CommandQueue         = g_D3D12Queue;
+                initInfo.NumFramesInFlight    = static_cast<int>(g_D3D12BufferCount);
+                initInfo.RTVFormat            = g_D3D12RtvFormat;
+                initInfo.DSVFormat            = DXGI_FORMAT_UNKNOWN;
+                initInfo.SrvDescriptorHeap    = g_D3D12SrvHeap;
+                initInfo.SrvDescriptorAllocFn = SrvDescriptorAlloc;
+                initInfo.SrvDescriptorFreeFn  = SrvDescriptorFree;
+                ImGui_ImplDX12_Init(&initInfo);
+            }
+        } else if (g_Api == RenderApi::D3D11) {
+            if (!CreateD3D11Rtv(pSwapChain)) {
+                return g_OrigPresent(pSwapChain, SyncInterval, Flags);
+            }
+        }
+    }
+
+    // Poll controller for L3+RB menu toggle and LB monster overlay trigger
+    ModXInputGamepad pad{};
+    const bool hasPad = ReadCurrentGamepadState(pad);
+    const WORD btns = hasPad ? pad.wButtons : 0;
+
+    // L3 + RB toggles settings menu (ergonomic Steam Deck / controller shortcut without colliding with R3/Select/LB)
+    const bool menuComboNow = ((btns & (kBtnL3 | kBtnRB)) == (kBtnL3 | kBtnRB));
+    if (menuComboNow && !g_PrevMenuCombo) {
+        g_GamepadMode.store(true, std::memory_order_relaxed);
+        ToggleSettingsMenu();
+    }
+    g_PrevMenuCombo = menuComboNow;
+
+    const bool menuOpen = IsSettingsMenuOpen();
+    if (menuOpen && hasPad) {
+        const bool lbNow = (btns & kBtnLB) != 0;
+        const bool rbNow = (btns & kBtnRB) != 0 && !menuComboNow;
+        if (lbNow && !g_PrevPadLB) SwitchSettingsMenuTab(0);
+        if (rbNow && !g_PrevPadRB) SwitchSettingsMenuTab(1);
+        g_PrevPadLB = lbNow;
+        g_PrevPadRB = rbNow;
+    } else {
+        g_PrevPadLB = (btns & kBtnLB) != 0;
+        g_PrevPadRB = (btns & kBtnRB) != 0;
+    }
+
+    // Update Monster Info Overlay active state (suppress LB while settings menu is open so tab-switching never toggles it)
+    const bool lbForOverlay = !menuOpen && ((btns & kBtnLB) != 0);
+    const bool altForOverlay = !menuOpen && ((GetAsyncKeyState(VK_LMENU) & 0x8000) != 0);
+    const bool ovlActive = UpdateOverlayTriggerState(lbForOverlay || altForOverlay, g_GameHwnd);
+
+    // Zero-cost fast path: when both menu and monster overlay are hidden, do ZERO GPU work!
+    if (!menuOpen && !ovlActive) {
+        return g_OrigPresent(pSwapChain, SyncInterval, Flags);
+    }
+
+    // Exact frame delta for silky monster card tracking
+    if (!g_QpcInit) {
+        QueryPerformanceFrequency(&g_QpcFreq);
+        QueryPerformanceCounter(&g_LastPresentQpc);
+        g_QpcInit = true;
+    }
+    LARGE_INTEGER curQpc{};
+    QueryPerformanceCounter(&curQpc);
+    float dtSec = (g_QpcFreq.QuadPart > 0)
+        ? static_cast<float>(static_cast<double>(curQpc.QuadPart - g_LastPresentQpc.QuadPart) / static_cast<double>(g_QpcFreq.QuadPart))
+        : 0.016f;
+    g_LastPresentQpc = curQpc;
+    if (dtSec < 0.001f) dtSec = 0.001f;
+    if (dtSec > 0.100f) dtSec = 0.100f;
+
+    // Begin Dear ImGui frame
+    if (g_Api == RenderApi::D3D12) ImGui_ImplDX12_NewFrame();
+    else                           ImGui_ImplDX11_NewFrame();
+    ImGui_ImplWin32_NewFrame();
+
+    ImGuiIO& io = ImGui::GetIO();
+    io.MouseDrawCursor = menuOpen && !g_GamepadMode.load(std::memory_order_relaxed);
+    if (menuOpen && hasPad) {
+        FeedGamepadToImGui(pad);
+    }
+
+    ImGui::NewFrame();
+
+    const float viewW = io.DisplaySize.x;
+    const float viewH = io.DisplaySize.y;
+
+    if (ovlActive && viewW >= 200.0f && viewH >= 200.0f) {
+        RenderMonsterOverlayImGui(ImGui::GetBackgroundDrawList(), viewW, viewH, dtSec);
+    }
+    if (menuOpen) {
+        RenderSettingsMenuImGui();
+    }
+
+    ImGui::Render();
+
+    // Submit ImGui draw commands directly into the game's backbuffer (in-process, Steam Deck & Fullscreen compatible!)
+    if (g_Api == RenderApi::D3D12) {
+        IDXGISwapChain3* sc3 = nullptr;
+        if (SUCCEEDED(pSwapChain->QueryInterface(IID_PPV_ARGS(&sc3))) && sc3) {
+            const UINT bbIdx = sc3->GetCurrentBackBufferIndex();
+            sc3->Release();
+
+            if (bbIdx < g_D3D12BufferCount && g_D3D12Frames[bbIdx].BackBuffer) {
+                D3D12FrameContext& fctx = g_D3D12Frames[bbIdx];
+                if (fctx.FenceValue != 0 && g_D3D12Fence->GetCompletedValue() < fctx.FenceValue) {
+                    g_D3D12Fence->SetEventOnCompletion(fctx.FenceValue, g_D3D12FenceEvent);
+                    WaitForSingleObject(g_D3D12FenceEvent, 2000);
+                }
+
+                if (SUCCEEDED(fctx.CommandAllocator->Reset()) &&
+                    SUCCEEDED(g_D3D12CmdList->Reset(fctx.CommandAllocator, nullptr))) {
+                    D3D12_RESOURCE_BARRIER barrier{};
+                    barrier.Type                   = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                    barrier.Transition.pResource   = fctx.BackBuffer;
+                    barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
+                    barrier.Transition.StateAfter  = D3D12_RESOURCE_STATE_RENDER_TARGET;
+                    g_D3D12CmdList->ResourceBarrier(1, &barrier);
+
+                    g_D3D12CmdList->OMSetRenderTargets(1, &fctx.RtvHandle, FALSE, nullptr);
+                    g_D3D12CmdList->SetDescriptorHeaps(1, &g_D3D12SrvHeap);
+
+                    ImGui_ImplDX12_RenderDrawData(ImGui::GetDrawData(), g_D3D12CmdList);
+
+                    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+                    barrier.Transition.StateAfter  = D3D12_RESOURCE_STATE_PRESENT;
+                    g_D3D12CmdList->ResourceBarrier(1, &barrier);
+
+                    if (SUCCEEDED(g_D3D12CmdList->Close())) {
+                        ID3D12CommandList* lists[1] = { g_D3D12CmdList };
+                        g_OrigExecuteCommandLists(g_D3D12Queue, 1, lists);
+                        fctx.FenceValue = ++g_D3D12FenceValue;
+                        g_D3D12Queue->Signal(g_D3D12Fence, fctx.FenceValue);
+                    }
+                }
+            }
+        }
+    } else if (g_Api == RenderApi::D3D11 && g_D3D11Rtv) {
+        ID3D11RenderTargetView* prevRtv = nullptr;
+        ID3D11DepthStencilView* prevDsv = nullptr;
+        g_D3D11Context->OMGetRenderTargets(1, &prevRtv, &prevDsv);
+
+        g_D3D11Context->OMSetRenderTargets(1, &g_D3D11Rtv, nullptr);
+        ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+
+        g_D3D11Context->OMSetRenderTargets(1, &prevRtv, prevDsv);
+        if (prevRtv) prevRtv->Release();
+        if (prevDsv) prevDsv->Release();
+    }
+
+    return g_OrigPresent(pSwapChain, SyncInterval, Flags);
+}
+
+// =============================================================================
+// Dummy SwapChain VTable Discovery (works on Windows 10/11 AND SteamOS/Proton!)
+// =============================================================================
+static bool ProbeD3D12VTables(HWND dummyHwnd, void** outPresent, void** outResize, void** outExecLists) {
+    HMODULE hDxgi  = LoadLibraryW(L"dxgi.dll");
+    HMODULE hD3d12 = LoadLibraryW(L"d3d12.dll");
+    if (!hDxgi || !hD3d12) return false;
+
+    using FnCreateDxgiFactory = HRESULT(WINAPI*)(REFIID, void**);
+    using FnD3D12CreateDev    = HRESULT(WINAPI*)(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**);
+    auto fnFactory = reinterpret_cast<FnCreateDxgiFactory>(GetProcAddress(hDxgi, "CreateDXGIFactory1"));
+    auto fnCreate  = reinterpret_cast<FnD3D12CreateDev>(GetProcAddress(hD3d12, "D3D12CreateDevice"));
+    if (!fnFactory || !fnCreate) return false;
+
+    IDXGIFactory4* factory = nullptr;
+    ID3D12Device* dev = nullptr;
+    ID3D12CommandQueue* queue = nullptr;
+    IDXGISwapChain1* sc = nullptr;
+    bool ok = false;
+
+    if (SUCCEEDED(fnFactory(IID_PPV_ARGS(&factory))) && factory &&
+        SUCCEEDED(fnCreate(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&dev))) && dev) {
+        D3D12_COMMAND_QUEUE_DESC qd{};
+        qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        if (SUCCEEDED(dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue))) && queue) {
+            DXGI_SWAP_CHAIN_DESC1 sd{};
+            sd.Width       = 100;
+            sd.Height      = 100;
+            sd.Format      = DXGI_FORMAT_R8G8B8A8_UNORM;
+            sd.SampleDesc  = { 1, 0 };
+            sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+            sd.BufferCount = 2;
+            sd.SwapEffect  = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+            if (SUCCEEDED(factory->CreateSwapChainForHwnd(queue, dummyHwnd, &sd, nullptr, nullptr, &sc)) && sc) {
+                void** scVt = *reinterpret_cast<void***>(sc);
+                void** qVt  = *reinterpret_cast<void***>(queue);
+                *outPresent   = scVt[8];
+                *outResize    = scVt[13];
+                *outExecLists = qVt[10];
+                ok = true;
+            }
+        }
+    }
+
+    if (sc)      sc->Release();
+    if (queue)   queue->Release();
+    if (dev)     dev->Release();
+    if (factory) factory->Release();
+    return ok;
+}
+
+static bool ProbeD3D11VTables(HWND dummyHwnd, void** outPresent, void** outResize) {
+    HMODULE hD3d11 = LoadLibraryW(L"d3d11.dll");
+    if (!hD3d11) return false;
+
+    using FnD3D11CreateDevAndSC = HRESULT(WINAPI*)(
+        IDXGIAdapter*, D3D_DRIVER_TYPE, HMODULE, UINT, const D3D_FEATURE_LEVEL*, UINT, UINT,
+        const DXGI_SWAP_CHAIN_DESC*, IDXGISwapChain**, ID3D11Device**, D3D_FEATURE_LEVEL*, ID3D11DeviceContext**);
+    auto fnCreate = reinterpret_cast<FnD3D11CreateDevAndSC>(GetProcAddress(hD3d11, "D3D11CreateDeviceAndSwapChain"));
+    if (!fnCreate) return false;
+
+    DXGI_SWAP_CHAIN_DESC sd{};
+    sd.BufferCount       = 2;
+    sd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    sd.BufferUsage       = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    sd.OutputWindow      = dummyHwnd;
+    sd.SampleDesc.Count  = 1;
+    sd.Windowed          = TRUE;
+    sd.SwapEffect        = DXGI_SWAP_EFFECT_DISCARD;
+
+    IDXGISwapChain* sc = nullptr;
+    ID3D11Device* dev = nullptr;
+    ID3D11DeviceContext* ctx = nullptr;
+    D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
+    const D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1 };
+    bool ok = false;
+
+    if (SUCCEEDED(fnCreate(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, levels, _countof(levels),
+            D3D11_SDK_VERSION, &sd, &sc, &dev, &fl, &ctx)) && sc) {
+        void** scVt = *reinterpret_cast<void***>(sc);
+        *outPresent = scVt[8];
+        *outResize  = scVt[13];
+        ok = true;
+    }
+
+    if (ctx) ctx->Release();
+    if (dev) dev->Release();
+    if (sc)  sc->Release();
+    return ok;
+}
+
+static DWORD WINAPI RenderHookInitThread(LPVOID) {
+    // Wait briefly until UE5 loads dxgi.dll and selects either d3d12.dll or d3d11.dll
+    for (int i = 0; i < 120 && !g_ShuttingDown.load(std::memory_order_relaxed); ++i) {
+        if (GetModuleHandleW(L"dxgi.dll") &&
+            (GetModuleHandleW(L"d3d12.dll") || GetModuleHandleW(L"d3d11.dll"))) {
+            break;
+        }
+        Sleep(100);
+    }
+    if (g_ShuttingDown.load(std::memory_order_relaxed)) return 0;
+
+    WNDCLASSEXW wc{};
+    wc.cbSize        = sizeof(wc);
+    wc.lpfnWndProc   = DefWindowProcW;
+    wc.hInstance     = GetModuleHandleW(nullptr);
+    wc.lpszClassName = L"DQM4DummyDxProbeWnd";
+    RegisterClassExW(&wc);
+
+    HWND dummyHwnd = CreateWindowExW(0, wc.lpszClassName, L"", WS_OVERLAPPEDWINDOW,
+        0, 0, 100, 100, nullptr, nullptr, wc.hInstance, nullptr);
+    if (!dummyHwnd) {
+        UnregisterClassW(wc.lpszClassName, wc.hInstance);
+        return 0;
+    }
+
+    void* addrPresent   = nullptr;
+    void* addrResize    = nullptr;
+    void* addrExecLists = nullptr;
+
+    const bool preferD3D11 = (GetModuleHandleW(L"d3d11.dll") != nullptr) && (GetModuleHandleW(L"d3d12.dll") == nullptr);
+    if (preferD3D11) {
+        if (!ProbeD3D11VTables(dummyHwnd, &addrPresent, &addrResize)) {
+            ProbeD3D12VTables(dummyHwnd, &addrPresent, &addrResize, &addrExecLists);
+        }
+    } else {
+        if (!ProbeD3D12VTables(dummyHwnd, &addrPresent, &addrResize, &addrExecLists)) {
+            ProbeD3D11VTables(dummyHwnd, &addrPresent, &addrResize);
+        }
+    }
+
+    DestroyWindow(dummyHwnd);
+    UnregisterClassW(wc.lpszClassName, wc.hInstance);
+
+    if (!addrPresent || !addrResize) {
+        RLOG("ERROR: Failed to probe DXGI SwapChain vtables!");
+        return 0;
+    }
+
+    if (MH_Initialize() != MH_OK && MH_Initialize() != MH_ERROR_ALREADY_INITIALIZED) {
+        RLOG("ERROR: MH_Initialize failed!");
+        return 0;
+    }
+
+    bool ok = true;
+    if (addrExecLists) {
+        if (MH_CreateHook(addrExecLists, reinterpret_cast<void*>(&HookExecuteCommandLists),
+                reinterpret_cast<void**>(&g_OrigExecuteCommandLists)) == MH_OK) {
+            MH_EnableHook(addrExecLists);
+        }
+    }
+    if (MH_CreateHook(addrResize, reinterpret_cast<void*>(&HookResizeBuffers),
+            reinterpret_cast<void**>(&g_OrigResizeBuffers)) == MH_OK) {
+        MH_EnableHook(addrResize);
+    } else {
+        ok = false;
+    }
+    if (MH_CreateHook(addrPresent, reinterpret_cast<void*>(&HookPresent),
+            reinterpret_cast<void**>(&g_OrigPresent)) == MH_OK) {
+        MH_EnableHook(addrPresent);
+    } else {
+        ok = false;
+    }
+
+    TryInstallXInputHook();
+
+    g_HooksInstalled.store(ok, std::memory_order_relaxed);
+    RLOG("DXGI Render Hooks installed (%s): Present=%p ResizeBuffers=%p ExecLists=%p",
+        ok ? "OK" : "PARTIAL", addrPresent, addrResize, addrExecLists);
+    return 0;
+}
+
+} // namespace
+
+void StartRenderHook(FnRenderLog logFn) {
+    g_Log = logFn;
+    g_ShuttingDown.store(false, std::memory_order_relaxed);
+    if (!g_InitThread) {
+        g_InitThread = CreateThread(nullptr, 0, RenderHookInitThread, nullptr, 0, nullptr);
+    }
+}
+
+void ShutdownRenderHook() {
+    g_ShuttingDown.store(true, std::memory_order_relaxed);
+    if (g_InitThread) {
+        WaitForSingleObject(g_InitThread, 1000);
+        CloseHandle(g_InitThread);
+        g_InitThread = nullptr;
+    }
+    DetachWndProc();
+    if (g_HooksInstalled.exchange(false)) {
+        MH_DisableHook(MH_ALL_HOOKS);
+        MH_Uninitialize();
+    }
+    std::lock_guard<std::mutex> lk(g_RenderMutex);
+    if (g_ImGuiReady) {
+        if (g_Api == RenderApi::D3D12) {
+            WaitForD3D12GpuIdle();
+            ImGui_ImplDX12_Shutdown();
+        } else if (g_Api == RenderApi::D3D11) {
+            ImGui_ImplDX11_Shutdown();
+        }
+        ImGui_ImplWin32_Shutdown();
+        ImGui::DestroyContext();
+        g_ImGuiReady = false;
+    }
+    ReleaseD3D12BackBuffers();
+    for (UINT i = 0; i < kMaxBuffers; ++i) {
+        if (g_D3D12Frames[i].CommandAllocator) { g_D3D12Frames[i].CommandAllocator->Release(); g_D3D12Frames[i].CommandAllocator = nullptr; }
+    }
+    if (g_D3D12CmdList)    { g_D3D12CmdList->Release(); g_D3D12CmdList = nullptr; }
+    if (g_D3D12Fence)      { g_D3D12Fence->Release();   g_D3D12Fence = nullptr; }
+    if (g_D3D12FenceEvent) { CloseHandle(g_D3D12FenceEvent); g_D3D12FenceEvent = nullptr; }
+    if (g_D3D12SrvHeap)    { g_D3D12SrvHeap->Release(); g_D3D12SrvHeap = nullptr; }
+    if (g_D3D12RtvHeap)    { g_D3D12RtvHeap->Release(); g_D3D12RtvHeap = nullptr; }
+    if (g_D3D12Queue)      { g_D3D12Queue->Release();   g_D3D12Queue = nullptr; }
+    if (g_D3D12Device)     { g_D3D12Device->Release();  g_D3D12Device = nullptr; }
+    if (g_D3D11Rtv)        { g_D3D11Rtv->Release();     g_D3D11Rtv = nullptr; }
+    if (g_D3D11Context)    { g_D3D11Context->Release(); g_D3D11Context = nullptr; }
+    if (g_D3D11Device)     { g_D3D11Device->Release();  g_D3D11Device = nullptr; }
+}
+
+ImFont* GetModFontRegular() { return g_FontRegular; }
+ImFont* GetModFontBold()    { return g_FontBold ? g_FontBold : g_FontRegular; }
+bool    IsMenuGamepadMode() { return g_GamepadMode.load(std::memory_order_relaxed); }

@@ -3,9 +3,9 @@
 
 struct ModConfig {
     // --- Flat World & Graphics ---
-    bool Enabled = true;
+    bool  Enabled = true;
     float CurveScale = 0.05f;
-    bool CurveEdgeFix = true;
+    bool  CurveEdgeFix = true;
     float PlaneDistanceScale = 2.50f;
 
     float FogOpacityScale = 0.15f;   // 0.00 = Off, 1.00 = Vanilla, up to 2.00
@@ -14,20 +14,20 @@ struct ModConfig {
     float DofScale = 0.00f;
     float FovOffset = 0.00f;         // -10.0 to +30.0 degrees
 
-    bool TerrainFullDetail = true;
-    bool InfiniteDrawDistance = false;
+    bool  TerrainFullDetail = true;
+    bool  InfiniteDrawDistance = false;
     float DrawDistanceScale = 4.00f;
 
     // --- Monster Overlay ---
-    bool OverlayEnabled = true;
-    int  OverlayTriggerMode = 0;     // 0 = Hold LB / Alt, 1 = Toggle LB / Alt, 2 = Always On
-    bool OverlayShowLoot = true;     // Show Normal & Rare drops when recruited in Monsterpedia
-    bool OverlayCompactMode = false; // Compact pill vs full info card
+    bool  OverlayEnabled = true;
+    int   OverlayTriggerMode = 0;    // 0 = Hold LB / Alt, 1 = Toggle LB / Alt, 2 = Always On
+    bool  OverlayShowLoot = true;    // Show Normal & Rare drops when recruited in Monsterpedia
+    bool  OverlayCompactMode = false;// Compact pill vs full info card
     float OverlayMaxDistance = 40.0f;// Meters (10m - 100m)
     float OverlayScale = 1.00f;      // 0.75 - 1.50 UI scale
 
     // --- Debug ---
-    bool LogAllMPCs = false;
+    bool  LogAllMPCs = false;
 };
 
 struct GuiCallbacks {
@@ -37,7 +37,11 @@ struct GuiCallbacks {
     bool (*SaveConfig)(const ModConfig& cfg);
 };
 
-// Initialize and toggle the floating Win32 configuration window (runs on its own thread)
-void ToggleSettingsWindow(const GuiCallbacks& cb);
-void NotifySettingsWindowExternalChange();
+// In-process Dear ImGui settings menu (mouse + keyboard + gamepad / Steam Deck compatible)
+void InitSettingsGui(const GuiCallbacks& cb);
+void ToggleSettingsMenu();
+void CloseSettingsMenu(bool restoreIfUnsaved);
+void SwitchSettingsMenuTab(int tabIdx);
+bool IsSettingsMenuOpen();
+void RenderSettingsMenuImGui();
 void ShutdownSettingsWindow();

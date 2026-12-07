@@ -16,6 +16,7 @@
 #include <algorithm>
 #include "gui.h"
 #include "overlay.h"
+#include "render_hook.h"
 
 // =============================================================================
 // winhttp.dll proxy table (92 exports)
@@ -3524,11 +3525,11 @@ static DWORD WINAPI ModWorkerThread(LPVOID) {
     // Open log file with read-sharing so it can be inspected while the game runs
     g_LogFile = _wfsopen(g_LogPath, L"w", _SH_DENYWR);
     LogMsg("============================================================");
-    LogMsg("DQM4 Flat World & Monster Overlay v3.5.7 starting...");
+    LogMsg("DQM4 Flat World & Monster Overlay v4.0.0 starting...");
 
     LoadConfig();
     if (!g_Cfg.Enabled) {
-        LogMsg("Mod starts disabled (Enabled=0 in DQM4FlatWorld.ini). Press F9 in-game to open settings.");
+        LogMsg("Mod starts disabled (Enabled=0 in DQM4FlatWorld.ini). Press F9 or L3+RB in-game to open settings.");
     }
 
     HMODULE exeMod = GetModuleHandleW(nullptr);
@@ -3946,24 +3947,12 @@ static DWORD WINAPI ModWorkerThread(LPVOID) {
     }
 
     LogMsg("Hooks installed successfully! Ready for gameplay.");
-    LogMsg("Hotkey: F9 = Open/Close Live Settings Window  |  LB / Left Alt = Monster Info Overlay");
-
-    StartMonsterOverlay();
+    LogMsg("Hotkeys: F9 / L3+RB = Settings Menu  |  LB / Left Alt = Monster Info Overlay");
 
     GuiCallbacks guiCb{ GuiGetCurrentConfig, GuiGetSavedConfig, GuiApplyConfig, GuiSaveConfig };
-
-    // F9 settings window toggle loop
-    bool prevF9 = false;
-    while (true) {
-        Sleep(50);
-
-        bool curF9 = (GetAsyncKeyState(VK_F9) & 0x8000) != 0;
-        if (curF9 && !prevF9) {
-            ToggleSettingsWindow(guiCb);
-            LogMsg("[Hotkey F9] Toggled Settings Window");
-        }
-        prevF9 = curF9;
-    }
+    InitSettingsGui(guiCb);
+    StartMonsterOverlay();
+    StartRenderHook(LogMsg);
 
     return 0;
 }
@@ -4011,6 +4000,7 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID) {
         HANDLE hThread = CreateThread(nullptr, 0, ModWorkerThread, nullptr, 0, nullptr);
         if (hThread) CloseHandle(hThread);
     } else if (fdwReason == DLL_PROCESS_DETACH) {
+        ShutdownRenderHook();
         ShutdownMonsterOverlay();
         ShutdownSettingsWindow();
         if (g_LogFile) {

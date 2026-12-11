@@ -717,15 +717,14 @@ static void ApplyCVarsOnGameThread(bool fogOnly = false, bool forceReapply = fal
 
         // Scale from exact captured vanilla values (game ships r.ViewDistanceScale=2.0, r.StaticMeshLODDistanceScale=0.5)
         // NOTE: foliage.LODDistanceScale is intentionally left untouched (raising it breaks Use_CameraDithering on bamboo/plants!)
+        // NOTE: Texture streaming pool CVars (r.Streaming.FullyLoadUsedTextures / r.MipMapLODBias / r.Streaming.Boost) are
+        //       intentionally left untouched so UE5 respects VRAM limits on Steam Deck (16GB unified RAM) & 8GB GPUs!
         float vanViewDist = getVanillaFloat(L"r.ViewDistanceScale", 2.0f);
         float vanMeshLod  = getVanillaFloat(L"r.StaticMeshLODDistanceScale", 0.5f);
         float vanLandLod  = getVanillaFloat(L"r.LandscapeLODDistributionScale", 1.0f);
         float vanFoliage  = getVanillaFloat(L"foliage.CullDistanceScale", 1.0f);
         float vanGrass    = getVanillaFloat(L"grass.CullDistanceScale", 1.0f);
 
-        applyFloat(L"r.Streaming.Boost", effScale, 1.0f, false);
-        applyInt(L"r.Streaming.FullyLoadUsedTextures", (inf || effScale >= 1.5f) ? 1 : 0, 0);
-        applyInt(L"r.MipMapLODBias", (inf || effScale >= 1.5f) ? -1 : 0, 0);
         applyFloat(L"r.ViewDistanceScale", vanViewDist * effScale, vanViewDist, false);
         applyFloat(L"r.StaticMeshLODDistanceScale", inf ? 0.05f : (vanMeshLod / effScale), vanMeshLod, false);
         applyFloat(L"r.LandscapeLODDistributionScale", vanLandLod * (inf ? 8.0f : (std::min)(effScale, 8.0f)), vanLandLod, false);
@@ -805,6 +804,34 @@ static bool SafeGetUObjectAt(FUObjectItem** chunks, int32_t idx, void** outObj) 
     }
 }
 
+static bool SafeGetUObjectWithSerialAt(FUObjectItem** chunks, int32_t idx, void** outObj, int32_t* outSerial) {
+    __try {
+        FUObjectItem* chunk = chunks[idx >> 16];
+        if (!chunk) return false;
+        const FUObjectItem& item = chunk[idx & 0xFFFF];
+        if (!item.Object || (item.Flags & 0x10200000)) return false;
+        *outObj    = item.Object;
+        *outSerial = item.SerialNumber;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+static bool SafeIsSlotStillAlive(FUObjectItem** chunks, int32_t numElements, void* obj, int32_t idx, int32_t serial) {
+    if (!chunks || !obj || idx < 0 || idx >= numElements) return false;
+    __try {
+        FUObjectItem* chunk = chunks[idx >> 16];
+        if (!chunk) return false;
+        const FUObjectItem& item = chunk[idx & 0xFFFF];
+        if (item.Object != obj || (item.Flags & 0x10200000)) return false;
+        if (serial != 0 && item.SerialNumber != serial) return false;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 static bool SafeReadUObjectClassFName(void* obj, uint64_t* outClassFName) {
     __try {
         if (!obj) return false;
@@ -839,27 +866,80 @@ enum class CompKind : uint8_t {
     Landscape       // ULandscapeComponent (ForcedLOD)
 };
 
+struct CachedCompClassKind {
+    uint32_t nameIdx = 0;
+    CompKind kind    = CompKind::None;
+};
+
 struct VanillaPrimCull {
-    float ldDist     = 0.0f;
-    float cachedDist = 0.0f;
+    void*   obj        = nullptr;
+    int32_t idx        = -1;
+    int32_t serial     = 0;
+    float   ldDist     = 0.0f;
+    float   cachedDist = 0.0f;
 };
 struct VanillaIsmCull {
+    void*   obj       = nullptr;
+    int32_t idx       = -1;
+    int32_t serial    = 0;
     int32_t startDist = 0;
     int32_t endDist   = 0;
 };
 struct VanillaHccCull {
-    float highDist = 0.0f;
-    float lowDist  = 0.0f;
+    void*   obj      = nullptr;
+    int32_t idx      = -1;
+    int32_t serial   = 0;
+    float   highDist = 0.0f;
+    float   lowDist  = 0.0f;
+};
+struct VanillaLandscapeLod {
+    void*   obj       = nullptr;
+    int32_t idx       = -1;
+    int32_t serial    = 0;
+    int32_t forcedLod = -1;
 };
 
-static std::unordered_map<void*, CompKind>          g_ClassKindCache;
-static std::unordered_map<uint64_t, VanillaPrimCull> g_VanillaPrimCull;
-static std::unordered_map<uint64_t, VanillaIsmCull>  g_VanillaIsmCull;
-static std::unordered_map<uint64_t, VanillaHccCull>  g_VanillaHccCull;
-static std::unordered_map<uint64_t, int32_t>         g_VanillaLandscapeLod;
+static std::unordered_map<void*, CachedCompClassKind>      g_ClassKindCache;
+static std::unordered_map<uint64_t, VanillaPrimCull>       g_VanillaPrimCull;
+static std::unordered_map<uint64_t, VanillaIsmCull>        g_VanillaIsmCull;
+static std::unordered_map<uint64_t, VanillaHccCull>        g_VanillaHccCull;
+static std::unordered_map<uint64_t, VanillaLandscapeLod>   g_VanillaLandscapeLod;
 static bool      g_LoggedSubclassSummary = false;
 static int32_t   g_LastSeenUObjectNum = 0;
 static ULONGLONG g_LastSublevelRescanTick = 0;
+
+static void PruneDeadComponentCachesSafe() {
+    if (!g_UObjectChunksPtr || !g_UObjectNumPtr) return;
+    int32_t numElements = *g_UObjectNumPtr;
+    FUObjectItem** chunks = reinterpret_cast<FUObjectItem**>(*g_UObjectChunksPtr);
+    if (!chunks || numElements <= 0 || numElements > 4000000) return;
+
+    auto pruneMap = [&](auto& mp) -> size_t {
+        size_t removed = 0;
+        for (auto it = mp.begin(); it != mp.end(); ) {
+            if (!SafeIsSlotStillAlive(chunks, numElements, it->second.obj, it->second.idx, it->second.serial)) {
+                it = mp.erase(it);
+                ++removed;
+            } else {
+                ++it;
+            }
+        }
+        return removed;
+    };
+
+    const size_t rPrim = pruneMap(g_VanillaPrimCull);
+    const size_t rIsm  = pruneMap(g_VanillaIsmCull);
+    const size_t rHcc  = pruneMap(g_VanillaHccCull);
+    const size_t rLand = pruneMap(g_VanillaLandscapeLod);
+    const size_t total = rPrim + rIsm + rHcc + rLand;
+    if (total > 0) {
+        LogMsg("Pruned %zu unloaded component cache entries (SM=%zu ISM=%zu HCC=%zu Land=%zu)",
+            total, rPrim, rIsm, rHcc, rLand);
+    }
+    if (g_ClassKindCache.size() > 8192) {
+        g_ClassKindCache.clear();
+    }
+}
 
 static bool SafeIsNonCdoUObject(void* obj) {
     __try {
@@ -870,12 +950,13 @@ static bool SafeIsNonCdoUObject(void* obj) {
     }
 }
 
-static bool SafeReadUObjectClassPtr(void* obj, void** outCls) {
+static bool SafeReadUObjectClassAndName(void* obj, void** outCls, uint32_t* outClsNameIdx) {
     __try {
         if (!obj) return false;
         void* cls = *reinterpret_cast<void**>((uint8_t*)obj + 0x10);
         if (!cls) return false;
         *outCls = cls;
+        *outClsNameIdx = *reinterpret_cast<uint32_t*>((uint8_t*)cls + 0x18);
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
@@ -997,18 +1078,20 @@ static bool SafeApplyHcc(void* comp, float newHigh, float newLow, void* target) 
     }
 }
 
-static bool UpdatePrimComponentCull(void* obj, int32_t idx, bool infiniteDraw, float drawScale) {
+static bool UpdatePrimComponentCull(void* obj, int32_t idx, int32_t serial, bool infiniteDraw, float drawScale) {
     float ld = 0.0f, cached = 0.0f;
     if (!SafeReadPrimCull(obj, &ld, &cached)) return false;
 
     uint64_t key = reinterpret_cast<uint64_t>(obj) ^ ((uint64_t)idx << 32);
     auto it = g_VanillaPrimCull.find(key);
-    if (it == g_VanillaPrimCull.end()) {
+    if (it == g_VanillaPrimCull.end() || it->second.obj != obj || it->second.serial != serial) {
         // Only capture components that actually have a finite vanilla draw distance
         bool validLd     = std::isfinite(ld)     && ld     > 1.0f && ld     < 10000000.0f;
         bool validCached = std::isfinite(cached) && cached > 1.0f && cached < 10000000.0f;
         if (!validLd && !validCached) return false;
-        it = g_VanillaPrimCull.emplace(key, VanillaPrimCull{ validLd ? ld : 0.0f, validCached ? cached : 0.0f }).first;
+        VanillaPrimCull rec{ obj, idx, serial, validLd ? ld : 0.0f, validCached ? cached : 0.0f };
+        g_VanillaPrimCull[key] = rec;
+        it = g_VanillaPrimCull.find(key);
     }
 
     float targetLd = 0.0f;
@@ -1058,18 +1141,20 @@ static int ApplyAllDistanceOverridesSafe(bool infiniteDraw, float drawScale, boo
 
     for (int32_t idx = 0; idx < numElements; ++idx) {
         void* obj = nullptr;
-        if (!SafeGetUObjectAt(chunks, idx, &obj)) continue;
+        int32_t serial = 0;
+        if (!SafeGetUObjectWithSerialAt(chunks, idx, &obj, &serial)) continue;
 
         void* clsPtr = nullptr;
-        if (!SafeReadUObjectClassPtr(obj, &clsPtr)) continue;
+        uint32_t clsNameIdx = 0;
+        if (!SafeReadUObjectClassAndName(obj, &clsPtr, &clsNameIdx)) continue;
 
         CompKind kind = CompKind::None;
         auto cit = g_ClassKindCache.find(clsPtr);
-        if (cit != g_ClassKindCache.end()) {
-            kind = cit->second;
+        if (cit != g_ClassKindCache.end() && cit->second.nameIdx == clsNameIdx) {
+            kind = cit->second.kind;
         } else {
             kind = SafeClassifyUClass(clsPtr, fnSM, fnISM, fnHCC, fnLand);
-            g_ClassKindCache.emplace(clsPtr, kind);
+            g_ClassKindCache[clsPtr] = CachedCompClassKind{ clsNameIdx, kind };
         }
 
         if (kind == CompKind::None) continue;
@@ -1086,10 +1171,11 @@ static int ApplyAllDistanceOverridesSafe(bool infiniteDraw, float drawScale, boo
             if (SafeReadLandscapeForcedLOD(obj, &curLod)) {
                 uint64_t key = reinterpret_cast<uint64_t>(obj) ^ ((uint64_t)idx << 32);
                 auto it = g_VanillaLandscapeLod.find(key);
-                if (it == g_VanillaLandscapeLod.end()) {
-                    it = g_VanillaLandscapeLod.emplace(key, curLod).first;
+                if (it == g_VanillaLandscapeLod.end() || it->second.obj != obj || it->second.serial != serial) {
+                    g_VanillaLandscapeLod[key] = VanillaLandscapeLod{ obj, idx, serial, curLod };
+                    it = g_VanillaLandscapeLod.find(key);
                 }
-                int32_t targetLod = terrainFullDetail ? 0 : it->second;
+                int32_t targetLod = terrainFullDetail ? 0 : it->second.forcedLod;
                 if (curLod != targetLod) {
                     if (SafeCallLandscapeSetForcedLOD(obj, targetLod)) ++cntLand;
                 }
@@ -1105,9 +1191,10 @@ static int ApplyAllDistanceOverridesSafe(bool infiniteDraw, float drawScale, boo
 
             uint64_t key = reinterpret_cast<uint64_t>(obj) ^ ((uint64_t)idx << 32);
             auto it = g_VanillaHccCull.find(key);
-            if (it == g_VanillaHccCull.end()) {
+            if (it == g_VanillaHccCull.end() || it->second.obj != obj || it->second.serial != serial) {
                 if ((!std::isfinite(hi) || hi <= 0.0f) && (!std::isfinite(lo) || lo <= 0.0f)) continue;
-                it = g_VanillaHccCull.emplace(key, VanillaHccCull{ hi, lo }).first;
+                g_VanillaHccCull[key] = VanillaHccCull{ obj, idx, serial, hi, lo };
+                it = g_VanillaHccCull.find(key);
             }
             float newHi = infiniteDraw ? kInfiniteHccFloat : (it->second.highDist * drawScale);
             float newLo = infiniteDraw ? kInfiniteHccFloat : (it->second.lowDist  * drawScale);
@@ -1124,10 +1211,12 @@ static int ApplyAllDistanceOverridesSafe(bool infiniteDraw, float drawScale, boo
             if (SafeReadIsmCull(obj, &sDist, &eDist)) {
                 uint64_t key = reinterpret_cast<uint64_t>(obj) ^ ((uint64_t)idx << 32);
                 auto it = g_VanillaIsmCull.find(key);
-                if (it == g_VanillaIsmCull.end() && eDist > 0 && eDist <= 10000000) {
-                    it = g_VanillaIsmCull.emplace(key, VanillaIsmCull{ sDist, eDist }).first;
+                if ((it == g_VanillaIsmCull.end() || it->second.obj != obj || it->second.serial != serial) &&
+                    eDist > 0 && eDist <= 10000000) {
+                    g_VanillaIsmCull[key] = VanillaIsmCull{ obj, idx, serial, sDist, eDist };
+                    it = g_VanillaIsmCull.find(key);
                 }
-                if (it != g_VanillaIsmCull.end()) {
+                if (it != g_VanillaIsmCull.end() && it->second.obj == obj && it->second.serial == serial) {
                     // (0, 0) = UE5 native no-cull with ZERO distance dither fade!
                     int32_t newS = infiniteDraw ? 0 : (int32_t)lroundf((float)it->second.startDist * drawScale);
                     int32_t newE = infiniteDraw ? 0 : (int32_t)lroundf((float)it->second.endDist   * drawScale);
@@ -1137,7 +1226,7 @@ static int ApplyAllDistanceOverridesSafe(bool infiniteDraw, float drawScale, boo
                 }
             }
             // 2b. Component-level LDMaxDrawDistance / CachedMaxDrawDistance (+0x25C/+0x260)!
-            if (UpdatePrimComponentCull(obj, idx, infiniteDraw, drawScale)) {
+            if (UpdatePrimComponentCull(obj, idx, serial, infiniteDraw, drawScale)) {
                 ++cntIsmPrim;
             }
             continue;
@@ -1145,7 +1234,7 @@ static int ApplyAllDistanceOverridesSafe(bool infiniteDraw, float drawScale, boo
 
         // 3. UStaticMeshComponent & ALL non-ISM subclasses (StaticMesh, SplineMesh, ControlPointMesh, etc.)
         if (kind == CompKind::StaticMesh) {
-            if (UpdatePrimComponentCull(obj, idx, infiniteDraw, drawScale)) {
+            if (UpdatePrimComponentCull(obj, idx, serial, infiniteDraw, drawScale)) {
                 ++cntSM;
             }
         }
@@ -3113,6 +3202,60 @@ static bool ComputeOverrideByRole(const MpcCollectionInfo& col, ScalarRole role,
     }
 }
 
+static bool ComputeMapHasCurveLocked(const MpcCollectionInfo& info, const std::unordered_map<uint64_t, float>& vanMap) {
+    if (info.kind != MpcKind::FieldCurve) return false;
+    float totalMult  = 1.0f;
+    float curveCoeff = 1.0f;
+    bool  hasTotal   = false;
+    bool  hasCoeff   = false;
+    for (const auto& pd : info.scalars) {
+        auto readVal = [&]() -> float {
+            auto vit = vanMap.find(pd.fname);
+            return (vit != vanMap.end()) ? vit->second : pd.defaultValue;
+        };
+        if (pd.role == ScalarRole::TotalOffsetMult) {
+            totalMult = readVal();
+            hasTotal  = true;
+        } else if (pd.name == L"CurveCoefficient") {
+            curveCoeff = readVal();
+            hasCoeff   = true;
+        }
+    }
+    if (!hasTotal && !hasCoeff) return false;
+    if (hasTotal && totalMult <= 0.001f) return false;
+    if (hasCoeff && curveCoeff <= 1e-7f) return false;
+    return true;
+}
+
+static void UpdateMapHasCurveLocked(const MpcCollectionInfo& info, const std::unordered_map<uint64_t, float>& vanMap) {
+    if (info.kind != MpcKind::FieldCurve) return;
+    const bool hasCurve = ComputeMapHasCurveLocked(info, vanMap);
+    if (g_CurrentMapHasCurve.exchange(hasCurve, std::memory_order_relaxed) != hasCurve) {
+        SyncFastVisualFlagsLocked();
+        g_PendingCVars.store(true, std::memory_order_relaxed);
+        LogMsg("Map curve state: %s (CurveEdgeFix %s)",
+            hasCurve ? "CURVED" : "FLAT/INDOOR",
+            g_EdgeFixFast.load(std::memory_order_relaxed) ? "ON" : "OFF");
+    }
+}
+
+static void EvictDeadTrackedInstancesLocked() {
+    for (auto it = g_TrackedInstances.begin(); it != g_TrackedInstances.end(); ) {
+        if (!SafeIsTrackedInstanceAlive(it->second)) {
+            void* deadPtr = it->first;
+            LogMsg("Evicted stale/GC'd MPC instance 0x%p (idx=%d)", deadPtr, it->second.internalIndex);
+            g_VanillaValues.erase(deadPtr);
+            g_LastAppliedValues.erase(deadPtr);
+            g_VanillaVectorValues.erase(deadPtr);
+            g_LastAppliedVectors.erase(deadPtr);
+            g_InitializedInstances.erase(deadPtr);
+            it = g_TrackedInstances.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
 static void ApplyAllOverridesToInstance(void* inst, bool forceAll = false) {
     if (!inst || !IsInstanceWorldValid(inst)) return;
     void* col = ResolveCollection(inst);
@@ -3146,14 +3289,6 @@ static void ApplyAllOverridesToInstance(void* inst, bool forceAll = false) {
                 vanMap[pd.fname] = vanillaVal;
             }
 
-            if (pd.role == ScalarRole::TotalOffsetMult) {
-                bool hasCurve = (vanillaVal > 0.001f);
-                if (g_CurrentMapHasCurve.exchange(hasCurve, std::memory_order_relaxed) != hasCurve) {
-                    SyncFastVisualFlagsLocked();
-                    g_PendingCVars.store(true, std::memory_order_relaxed);
-                }
-            }
-
             float targetVal = vanillaVal;
             if (ComputeOverrideByRole(*info, pd.role, vanillaVal, g_Cfg, g_ModActive, targetVal)) {
                 auto lit = lastMap.find(pd.fname);
@@ -3163,6 +3298,7 @@ static void ApplyAllOverridesToInstance(void* inst, bool forceAll = false) {
                 }
             }
         }
+        UpdateMapHasCurveLocked(*info, vanMap);
 
         // Also reapply FogColor / DistantViewColor vectors ONLY when changed
         auto vecIt = g_VanillaVectorValues.find(inst);
@@ -3289,12 +3425,8 @@ static bool __fastcall HookSetScalarParameterValue(void* inst, uint64_t paramNam
 
             auto rit = info->scalarRoles.find(paramName);
             if (rit != info->scalarRoles.end()) {
-                if (rit->second == ScalarRole::TotalOffsetMult) {
-                    bool hasCurve = (value > 0.001f);
-                    if (g_CurrentMapHasCurve.exchange(hasCurve, std::memory_order_relaxed) != hasCurve) {
-                        SyncFastVisualFlagsLocked();
-                        g_PendingCVars.store(true, std::memory_order_relaxed);
-                    }
+                if (rit->second == ScalarRole::TotalOffsetMult || rit->second == ScalarRole::CurveCoeff) {
+                    UpdateMapHasCurveLocked(*info, g_VanillaValues[inst]);
                 }
                 float overridden = value;
                 if (ComputeOverrideByRole(*info, rit->second, value, g_Cfg, g_ModActive, overridden)) {
@@ -3362,6 +3494,7 @@ static void __fastcall HookUpdateRenderState(void* inst, uint8_t bRecreateUnifor
         float dScale = 1.0f, fogOp = 1.0f, fogDist = 1.0f, dofScale = 1.0f;
         {
             std::lock_guard<std::mutex> lock(g_StateMutex);
+            EvictDeadTrackedInstancesLocked();
             active      = g_ModActive && g_Cfg.Enabled;
             fogOp       = active ? g_Cfg.FogOpacityScale  : 1.0f;
             fogDist     = active ? g_Cfg.FogDistanceScale : 1.0f;
@@ -3370,6 +3503,7 @@ static void __fastcall HookUpdateRenderState(void* inst, uint8_t bRecreateUnifor
             infDraw     = active && g_Cfg.InfiniteDrawDistance;
             dScale      = active ? g_Cfg.DrawDistanceScale : 1.0f;
         }
+        PruneDeadComponentCachesSafe();
         ApplyCVarsOnGameThread(false, true);
         ApplyPostProcessOverridesSafe(fogOp, fogDist, dofScale);
         ApplyAllDistanceOverridesSafe(infDraw, dScale, fullTerrain);
@@ -3388,20 +3522,10 @@ static void __fastcall HookUpdateRenderState(void* inst, uint8_t bRecreateUnifor
             float dScale = 1.0f, fogOp = 1.0f, fogDist = 1.0f, dofScale = 1.0f;
             {
                 std::lock_guard<std::mutex> lock(g_StateMutex);
-                for (auto it = g_TrackedInstances.begin(); it != g_TrackedInstances.end(); ) {
-                    if (!SafeIsTrackedInstanceAlive(it->second)) {
-                        void* deadPtr = it->first;
-                        LogMsg("Evicted stale/GC'd MPC instance 0x%p (idx=%d)", deadPtr, it->second.internalIndex);
-                        g_VanillaValues.erase(deadPtr);
-                        g_LastAppliedValues.erase(deadPtr);
-                        g_VanillaVectorValues.erase(deadPtr);
-                        g_LastAppliedVectors.erase(deadPtr);
-                        g_InitializedInstances.erase(deadPtr);
-                        it = g_TrackedInstances.erase(it);
-                    } else {
-                        instList.push_back(it->first);
-                        ++it;
-                    }
+                EvictDeadTrackedInstancesLocked();
+                instList.reserve(g_TrackedInstances.size());
+                for (const auto& kv : g_TrackedInstances) {
+                    instList.push_back(kv.first);
                 }
                 active      = g_ModActive && g_Cfg.Enabled;
                 fogOp       = active ? g_Cfg.FogOpacityScale  : 1.0f;
@@ -3525,7 +3649,7 @@ static DWORD WINAPI ModWorkerThread(LPVOID) {
     // Open log file with read-sharing so it can be inspected while the game runs
     g_LogFile = _wfsopen(g_LogPath, L"w", _SH_DENYWR);
     LogMsg("============================================================");
-    LogMsg("DQM4 Flat World & Monster Overlay v4.0.0 starting...");
+    LogMsg("DQM4 Flat World & Monster Overlay v4.0.1 starting...");
 
     LoadConfig();
     if (!g_Cfg.Enabled) {

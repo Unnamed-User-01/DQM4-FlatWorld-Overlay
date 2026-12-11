@@ -178,7 +178,7 @@ void RenderSettingsMenuImGui() {
         ImGuiWindowFlags_NoCollapse |
         ImGuiWindowFlags_NoSavedSettings;
 
-    if (ImGui::Begin("DQM4 Flat World & Monster Overlay v4.0.1###DQM4Settings", &openFlag, wFlags)) {
+    if (ImGui::Begin("DQM4 Flat World & Monster Overlay v4.2.0###DQM4Settings", &openFlag, wFlags)) {
         // Handle gamepad B button cleanly (exits active slider first; closes menu only when idle)
         if (!ImGui::IsAnyItemActive() && ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false)) {
             openFlag = false;

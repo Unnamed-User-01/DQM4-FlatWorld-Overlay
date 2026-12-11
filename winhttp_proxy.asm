@@ -105,4 +105,121 @@ PROXY_FN WinHttpWebSocketShutdown, 89
 PROXY_FN WinHttpWriteData, 90
 PROXY_FN WinHttpWriteProxySettings, 91
 
+; =============================================================================
+; Surgical Distance-Aware Downward-Only (-Z) Occlusion Bounds Hooks (v4.2.0)
+; Replaces global r.ExpandAllOcclusionTestedBBoxesAmount=2000 with exact -Z
+; expansion only beyond PlaneDistance (0 cm bloat on nearby bamboo & 0 cm +Z/XY)
+; =============================================================================
+EXTERN g_OccHookActive:BYTE
+EXTERN g_ExpandOccFloatPtr:QWORD
+EXTERN g_HwOccResume:QWORD
+EXTERN g_HzbOccResume:QWORD
+EXTERN AdjustOcclusionBounds:PROC
+
+PUBLIC OccHookHW
+OccHookHW PROC
+    cmp     byte ptr [g_OccHookActive], 0
+    je      hw_done
+
+    push    rbp
+    mov     rbp, rsp
+    and     rsp, -16
+    sub     rsp, 0B0h
+
+    mov     qword ptr [rsp+20h], rax
+    mov     qword ptr [rsp+28h], rdx
+    mov     qword ptr [rsp+30h], r8
+    mov     qword ptr [rsp+38h], r9
+    mov     qword ptr [rsp+40h], r10
+    mov     qword ptr [rsp+48h], r11
+    movaps  xmmword ptr [rsp+50h], xmm0
+    movaps  xmmword ptr [rsp+60h], xmm1
+    movaps  xmmword ptr [rsp+70h], xmm2
+    movaps  xmmword ptr [rsp+80h], xmm3
+    movaps  xmmword ptr [rsp+90h], xmm4
+    movaps  xmmword ptr [rsp+0A0h], xmm5
+
+    lea     rdx, [rsi + 50h]
+    call    AdjustOcclusionBounds
+    mov     rcx, rax
+
+    movaps  xmm5, xmmword ptr [rsp+0A0h]
+    movaps  xmm4, xmmword ptr [rsp+90h]
+    movaps  xmm3, xmmword ptr [rsp+80h]
+    movaps  xmm2, xmmword ptr [rsp+70h]
+    movaps  xmm1, xmmword ptr [rsp+60h]
+    movaps  xmm0, xmmword ptr [rsp+50h]
+    mov     r11, qword ptr [rsp+48h]
+    mov     r10, qword ptr [rsp+40h]
+    mov     r9,  qword ptr [rsp+38h]
+    mov     r8,  qword ptr [rsp+30h]
+    mov     rdx, qword ptr [rsp+28h]
+    mov     rax, qword ptr [rsp+20h]
+
+    mov     rsp, rbp
+    pop     rbp
+
+hw_done:
+    movups  xmm9, xmmword ptr [rcx]
+    push    rax
+    mov     rax, qword ptr [g_ExpandOccFloatPtr]
+    movss   xmm12, dword ptr [rax]
+    pop     rax
+    cvtps2pd xmm12, xmm12
+    jmp     qword ptr [g_HwOccResume]
+OccHookHW ENDP
+
+PUBLIC OccHookHZB
+OccHookHZB PROC
+    cmp     byte ptr [g_OccHookActive], 0
+    je      hzb_done
+
+    push    rbp
+    mov     rbp, rsp
+    and     rsp, -16
+    sub     rsp, 0B0h
+
+    mov     qword ptr [rsp+20h], rax
+    mov     qword ptr [rsp+28h], rdx
+    mov     qword ptr [rsp+30h], r8
+    mov     qword ptr [rsp+38h], r9
+    mov     qword ptr [rsp+40h], r10
+    mov     qword ptr [rsp+48h], r11
+    movaps  xmmword ptr [rsp+50h], xmm0
+    movaps  xmmword ptr [rsp+60h], xmm1
+    movaps  xmmword ptr [rsp+70h], xmm2
+    movaps  xmmword ptr [rsp+80h], xmm3
+    movaps  xmmword ptr [rsp+90h], xmm4
+    movaps  xmmword ptr [rsp+0A0h], xmm5
+
+    lea     rdx, [r14 + 50h]
+    call    AdjustOcclusionBounds
+    mov     rcx, rax
+
+    movaps  xmm5, xmmword ptr [rsp+0A0h]
+    movaps  xmm4, xmmword ptr [rsp+90h]
+    movaps  xmm3, xmmword ptr [rsp+80h]
+    movaps  xmm2, xmmword ptr [rsp+70h]
+    movaps  xmm1, xmmword ptr [rsp+60h]
+    movaps  xmm0, xmmword ptr [rsp+50h]
+    mov     r11, qword ptr [rsp+48h]
+    mov     r10, qword ptr [rsp+40h]
+    mov     r9,  qword ptr [rsp+38h]
+    mov     r8,  qword ptr [rsp+30h]
+    mov     rdx, qword ptr [rsp+28h]
+    mov     rax, qword ptr [rsp+20h]
+
+    mov     rsp, rbp
+    pop     rbp
+
+hzb_done:
+    movups  xmm10, xmmword ptr [rcx]
+    push    rax
+    mov     rax, qword ptr [g_ExpandOccFloatPtr]
+    movss   xmm11, dword ptr [rax]
+    pop     rax
+    cvtps2pd xmm11, xmm11
+    jmp     qword ptr [g_HzbOccResume]
+OccHookHZB ENDP
+
 END

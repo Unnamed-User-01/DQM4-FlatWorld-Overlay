@@ -74,6 +74,7 @@ static HANDLE g_InitThread = nullptr;
 static FnPresent             g_OrigPresent = nullptr;
 static FnResizeBuffers       g_OrigResizeBuffers = nullptr;
 static FnExecuteCommandLists g_OrigExecuteCommandLists = nullptr;
+static void*                 g_HookedExecListsTarget = nullptr;
 static FnXInputGetState      g_OrigXInputGetState = nullptr;
 static void*                 g_HookedXInputTarget = nullptr;
 
@@ -83,10 +84,12 @@ static RenderApi        g_Api = RenderApi::None;
 static bool             g_ImGuiReady = false;
 static bool             g_RtvsDirty = false;
 static IDXGISwapChain*  g_ActiveSwapChain = nullptr;
+static IDXGISwapChain3* g_D3D12SwapChain3 = nullptr;
 static HWND             g_GameHwnd = nullptr;
 static WNDPROC          g_OrigWndProc = nullptr;
 static ImFont*          g_FontRegular = nullptr;
 static ImFont*          g_FontBold = nullptr;
+static std::vector<std::vector<uint8_t>> g_SharedCjkFontData;
 static std::atomic<bool> g_GamepadMode{ false };
 
 // D3D12 state
@@ -186,7 +189,62 @@ static bool FileExistsA(const char* path) {
     return (attr != INVALID_FILE_ATTRIBUTES) && ((attr & FILE_ATTRIBUTE_DIRECTORY) == 0);
 }
 
-static ImFont* LoadFontFamilyWithFallbacks(const char* const* basePaths, const char* const* cjkPaths, float defaultSize) {
+static bool ReadFontFileToBuffer(const char* path, std::vector<uint8_t>& outBuf) {
+    HANDLE h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER sz{};
+    if (!GetFileSizeEx(h, &sz) || sz.QuadPart <= 0 || sz.QuadPart > (64LL * 1024 * 1024)) {
+        CloseHandle(h);
+        return false;
+    }
+    outBuf.resize(static_cast<size_t>(sz.QuadPart));
+    DWORD readBytes = 0;
+    const bool ok = ReadFile(h, outBuf.data(), static_cast<DWORD>(outBuf.size()), &readBytes, nullptr) &&
+                    (readBytes == static_cast<DWORD>(outBuf.size()));
+    CloseHandle(h);
+    if (!ok) outBuf.clear();
+    return ok;
+}
+
+static void LoadSharedCjkBuffersOnce() {
+    if (!g_SharedCjkFontData.empty()) return;
+
+    auto tryLoadOne = [&](const char* const* candidates) -> bool {
+        for (int i = 0; candidates[i] != nullptr; ++i) {
+            if (!FileExistsA(candidates[i])) continue;
+            std::vector<uint8_t> buf;
+            if (ReadFontFileToBuffer(candidates[i], buf)) {
+                RLOG("ImGui cached shared CJK font: %s (%.1f MB)",
+                    candidates[i], static_cast<double>(buf.size()) / (1024.0 * 1024.0));
+                g_SharedCjkFontData.push_back(std::move(buf));
+                return true;
+            }
+        }
+        return false;
+    };
+
+    // SteamOS / Proton: a single NotoSansCJK TTC covers JA + ZH-CN + ZH-TW + KO
+    static const char* kNotoCjk[] = {
+        "Z:\\usr\\share\\fonts\\noto-cjk\\NotoSansCJK-Regular.ttc",
+        "Z:\\usr\\share\\fonts\\opentype\\noto\\NotoSansCJK-Regular.ttc",
+        "Z:\\usr\\share\\fonts\\noto\\NotoSansCJK-Regular.ttc",
+        nullptr
+    };
+    if (tryLoadOne(kNotoCjk)) return;
+
+    // Windows: load at most one font per CJK script (skip redundant Meiryo if YuGothic exists!)
+    // and share the single in-memory buffer across both Regular & Bold (~80-90 MB RAM saved!)
+    static const char* kWinJa[]   = { "C:\\Windows\\Fonts\\YuGothM.ttc", "C:\\Windows\\Fonts\\meiryo.ttc", nullptr };
+    static const char* kWinZhCn[] = { "C:\\Windows\\Fonts\\msyh.ttc", nullptr };
+    static const char* kWinZhTw[] = { "C:\\Windows\\Fonts\\msjh.ttc", nullptr };
+    static const char* kWinKo[]   = { "C:\\Windows\\Fonts\\malgun.ttf", nullptr };
+    tryLoadOne(kWinJa);
+    tryLoadOne(kWinZhCn);
+    tryLoadOne(kWinZhTw);
+    tryLoadOne(kWinKo);
+}
+
+static ImFont* LoadFontFamilyWithSharedCjk(const char* const* basePaths, float defaultSize) {
     ImGuiIO& io = ImGui::GetIO();
     ImFont* font = nullptr;
 
@@ -208,17 +266,14 @@ static ImFont* LoadFontFamilyWithFallbacks(const char* const* basePaths, const c
         RLOG("ImGui using built-in default font fallback");
     }
 
-    // Merge CJK fallbacks (Japanese, Simplified/Traditional Chinese, Korean) for Windows & SteamOS/Proton
-    for (int i = 0; cjkPaths[i] != nullptr; ++i) {
-        if (FileExistsA(cjkPaths[i])) {
-            ImFontConfig mergeCfg{};
-            mergeCfg.MergeMode = true;
-            mergeCfg.OversampleH = 1;
-            mergeCfg.OversampleV = 1;
-            if (io.Fonts->AddFontFromFileTTF(cjkPaths[i], defaultSize, &mergeCfg)) {
-                RLOG("ImGui merged CJK font: %s", cjkPaths[i]);
-            }
-        }
+    for (auto& buf : g_SharedCjkFontData) {
+        if (buf.empty()) continue;
+        ImFontConfig mergeCfg{};
+        mergeCfg.MergeMode = true;
+        mergeCfg.OversampleH = 1;
+        mergeCfg.OversampleV = 1;
+        mergeCfg.FontDataOwnedByAtlas = false;
+        io.Fonts->AddFontFromMemoryTTF(buf.data(), static_cast<int>(buf.size()), defaultSize, &mergeCfg);
     }
     return font;
 }
@@ -241,17 +296,6 @@ static void SetupImGuiStyleAndFonts() {
         "Z:\\usr\\share\\fonts\\liberation\\LiberationSans-Regular.ttf",
         nullptr
     };
-    static const char* kRegCjk[] = {
-        "C:\\Windows\\Fonts\\YuGothM.ttc",
-        "C:\\Windows\\Fonts\\meiryo.ttc",
-        "C:\\Windows\\Fonts\\msyh.ttc",
-        "C:\\Windows\\Fonts\\msjh.ttc",
-        "C:\\Windows\\Fonts\\malgun.ttf",
-        "Z:\\usr\\share\\fonts\\noto-cjk\\NotoSansCJK-Regular.ttc",
-        "Z:\\usr\\share\\fonts\\opentype\\noto\\NotoSansCJK-Regular.ttc",
-        "Z:\\usr\\share\\fonts\\noto\\NotoSansCJK-Regular.ttc",
-        nullptr
-    };
     static const char* kBoldBase[] = {
         "C:\\Windows\\Fonts\\segoeuib.ttf",
         "C:\\Windows\\Fonts\\arialbd.ttf",
@@ -262,20 +306,10 @@ static void SetupImGuiStyleAndFonts() {
         "Z:\\usr\\share\\fonts\\liberation\\LiberationSans-Bold.ttf",
         nullptr
     };
-    static const char* kBoldCjk[] = {
-        "C:\\Windows\\Fonts\\YuGothB.ttc",
-        "C:\\Windows\\Fonts\\meiryob.ttc",
-        "C:\\Windows\\Fonts\\msyhbd.ttc",
-        "C:\\Windows\\Fonts\\msjhbd.ttc",
-        "C:\\Windows\\Fonts\\malgunbd.ttf",
-        "Z:\\usr\\share\\fonts\\noto-cjk\\NotoSansCJK-Bold.ttc",
-        "Z:\\usr\\share\\fonts\\opentype\\noto\\NotoSansCJK-Bold.ttc",
-        "Z:\\usr\\share\\fonts\\noto-cjk\\NotoSansCJK-Regular.ttc",
-        nullptr
-    };
 
-    g_FontRegular = LoadFontFamilyWithFallbacks(kRegBase,  kRegCjk,  16.0f);
-    g_FontBold    = LoadFontFamilyWithFallbacks(kBoldBase, kBoldCjk, 16.0f);
+    LoadSharedCjkBuffersOnce();
+    g_FontRegular = LoadFontFamilyWithSharedCjk(kRegBase,  16.0f);
+    g_FontBold    = LoadFontFamilyWithSharedCjk(kBoldBase, 16.0f);
 
     // Sleek dark modern theme matching our previous DQM4 Flat World settings window
     ImGui::StyleColorsDark();
@@ -541,6 +575,16 @@ static bool CreateD3D12BackBuffers(IDXGISwapChain* pSwapChain) {
     return true;
 }
 
+static void DetachExecuteCommandListsHook() {
+    if (g_HookedExecListsTarget) {
+        MH_DisableHook(g_HookedExecListsTarget);
+        MH_RemoveHook(g_HookedExecListsTarget);
+        g_HookedExecListsTarget = nullptr;
+        g_OrigExecuteCommandLists = nullptr;
+        RLOG("Detached ExecuteCommandLists hook after queue capture (0 ns GPU submit overhead)");
+    }
+}
+
 static bool InitD3D12Renderer(IDXGISwapChain* pSwapChain, ID3D12Device* dev, ID3D12CommandQueue* queue) {
     DXGI_SWAP_CHAIN_DESC sd{};
     if (FAILED(pSwapChain->GetDesc(&sd)) || !sd.OutputWindow) return false;
@@ -612,8 +656,10 @@ static bool InitD3D12Renderer(IDXGISwapChain* pSwapChain, ID3D12Device* dev, ID3
 
     AttachWndProc(sd.OutputWindow);
     g_ActiveSwapChain = pSwapChain;
+    pSwapChain->QueryInterface(IID_PPV_ARGS(&g_D3D12SwapChain3));
     g_Api = RenderApi::D3D12;
     g_ImGuiReady = true;
+    DetachExecuteCommandListsHook();
     RLOG("ImGui D3D12 renderer initialized (Buffers=%u, Format=%d, %ux%u)",
         g_D3D12BufferCount, static_cast<int>(g_D3D12RtvFormat), sd.BufferDesc.Width, sd.BufferDesc.Height);
     return true;
@@ -652,6 +698,7 @@ static bool InitD3D11Renderer(IDXGISwapChain* pSwapChain, ID3D11Device* dev) {
     g_ActiveSwapChain = pSwapChain;
     g_Api = RenderApi::D3D11;
     g_ImGuiReady = true;
+    DetachExecuteCommandListsHook();
     RLOG("ImGui D3D11 renderer initialized (%ux%u)", sd.BufferDesc.Width, sd.BufferDesc.Height);
     return true;
 }
@@ -852,44 +899,44 @@ static HRESULT STDMETHODCALLTYPE HookPresent(IDXGISwapChain* pSwapChain, UINT Sy
     ImGui::Render();
 
     // Submit ImGui draw commands directly into the game's backbuffer (in-process, Steam Deck & Fullscreen compatible!)
-    if (g_Api == RenderApi::D3D12) {
-        IDXGISwapChain3* sc3 = nullptr;
-        if (SUCCEEDED(pSwapChain->QueryInterface(IID_PPV_ARGS(&sc3))) && sc3) {
-            const UINT bbIdx = sc3->GetCurrentBackBufferIndex();
-            sc3->Release();
+    if (g_Api == RenderApi::D3D12 && g_D3D12SwapChain3) {
+        const UINT bbIdx = g_D3D12SwapChain3->GetCurrentBackBufferIndex();
 
-            if (bbIdx < g_D3D12BufferCount && g_D3D12Frames[bbIdx].BackBuffer) {
-                D3D12FrameContext& fctx = g_D3D12Frames[bbIdx];
-                if (fctx.FenceValue != 0 && g_D3D12Fence->GetCompletedValue() < fctx.FenceValue) {
-                    g_D3D12Fence->SetEventOnCompletion(fctx.FenceValue, g_D3D12FenceEvent);
-                    WaitForSingleObject(g_D3D12FenceEvent, 2000);
-                }
+        if (bbIdx < g_D3D12BufferCount && g_D3D12Frames[bbIdx].BackBuffer) {
+            D3D12FrameContext& fctx = g_D3D12Frames[bbIdx];
+            if (fctx.FenceValue != 0 && g_D3D12Fence->GetCompletedValue() < fctx.FenceValue) {
+                g_D3D12Fence->SetEventOnCompletion(fctx.FenceValue, g_D3D12FenceEvent);
+                WaitForSingleObject(g_D3D12FenceEvent, 2000);
+            }
 
-                if (SUCCEEDED(fctx.CommandAllocator->Reset()) &&
-                    SUCCEEDED(g_D3D12CmdList->Reset(fctx.CommandAllocator, nullptr))) {
-                    D3D12_RESOURCE_BARRIER barrier{};
-                    barrier.Type                   = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                    barrier.Transition.pResource   = fctx.BackBuffer;
-                    barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-                    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
-                    barrier.Transition.StateAfter  = D3D12_RESOURCE_STATE_RENDER_TARGET;
-                    g_D3D12CmdList->ResourceBarrier(1, &barrier);
+            if (SUCCEEDED(fctx.CommandAllocator->Reset()) &&
+                SUCCEEDED(g_D3D12CmdList->Reset(fctx.CommandAllocator, nullptr))) {
+                D3D12_RESOURCE_BARRIER barrier{};
+                barrier.Type                   = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                barrier.Transition.pResource   = fctx.BackBuffer;
+                barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
+                barrier.Transition.StateAfter  = D3D12_RESOURCE_STATE_RENDER_TARGET;
+                g_D3D12CmdList->ResourceBarrier(1, &barrier);
 
-                    g_D3D12CmdList->OMSetRenderTargets(1, &fctx.RtvHandle, FALSE, nullptr);
-                    g_D3D12CmdList->SetDescriptorHeaps(1, &g_D3D12SrvHeap);
+                g_D3D12CmdList->OMSetRenderTargets(1, &fctx.RtvHandle, FALSE, nullptr);
+                g_D3D12CmdList->SetDescriptorHeaps(1, &g_D3D12SrvHeap);
 
-                    ImGui_ImplDX12_RenderDrawData(ImGui::GetDrawData(), g_D3D12CmdList);
+                ImGui_ImplDX12_RenderDrawData(ImGui::GetDrawData(), g_D3D12CmdList);
 
-                    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
-                    barrier.Transition.StateAfter  = D3D12_RESOURCE_STATE_PRESENT;
-                    g_D3D12CmdList->ResourceBarrier(1, &barrier);
+                barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+                barrier.Transition.StateAfter  = D3D12_RESOURCE_STATE_PRESENT;
+                g_D3D12CmdList->ResourceBarrier(1, &barrier);
 
-                    if (SUCCEEDED(g_D3D12CmdList->Close())) {
-                        ID3D12CommandList* lists[1] = { g_D3D12CmdList };
+                if (SUCCEEDED(g_D3D12CmdList->Close())) {
+                    ID3D12CommandList* lists[1] = { g_D3D12CmdList };
+                    if (g_OrigExecuteCommandLists) {
                         g_OrigExecuteCommandLists(g_D3D12Queue, 1, lists);
-                        fctx.FenceValue = ++g_D3D12FenceValue;
-                        g_D3D12Queue->Signal(g_D3D12Fence, fctx.FenceValue);
+                    } else {
+                        g_D3D12Queue->ExecuteCommandLists(1, lists);
                     }
+                    fctx.FenceValue = ++g_D3D12FenceValue;
+                    g_D3D12Queue->Signal(g_D3D12Fence, fctx.FenceValue);
                 }
             }
         }
@@ -1057,7 +1104,9 @@ static DWORD WINAPI RenderHookInitThread(LPVOID) {
     if (addrExecLists) {
         if (MH_CreateHook(addrExecLists, reinterpret_cast<void*>(&HookExecuteCommandLists),
                 reinterpret_cast<void**>(&g_OrigExecuteCommandLists)) == MH_OK) {
-            MH_EnableHook(addrExecLists);
+            if (MH_EnableHook(addrExecLists) == MH_OK) {
+                g_HookedExecListsTarget = addrExecLists;
+            }
         }
     }
     if (MH_CreateHook(addrResize, reinterpret_cast<void*>(&HookResizeBuffers),
@@ -1124,11 +1173,14 @@ void ShutdownRenderHook() {
     if (g_D3D12FenceEvent) { CloseHandle(g_D3D12FenceEvent); g_D3D12FenceEvent = nullptr; }
     if (g_D3D12SrvHeap)    { g_D3D12SrvHeap->Release(); g_D3D12SrvHeap = nullptr; }
     if (g_D3D12RtvHeap)    { g_D3D12RtvHeap->Release(); g_D3D12RtvHeap = nullptr; }
+    if (g_D3D12SwapChain3) { g_D3D12SwapChain3->Release(); g_D3D12SwapChain3 = nullptr; }
     if (g_D3D12Queue)      { g_D3D12Queue->Release();   g_D3D12Queue = nullptr; }
     if (g_D3D12Device)     { g_D3D12Device->Release();  g_D3D12Device = nullptr; }
     if (g_D3D11Rtv)        { g_D3D11Rtv->Release();     g_D3D11Rtv = nullptr; }
     if (g_D3D11Context)    { g_D3D11Context->Release(); g_D3D11Context = nullptr; }
     if (g_D3D11Device)     { g_D3D11Device->Release();  g_D3D11Device = nullptr; }
+    g_SharedCjkFontData.clear();
+    g_SharedCjkFontData.shrink_to_fit();
 }
 
 ImFont* GetModFontRegular() { return g_FontRegular; }

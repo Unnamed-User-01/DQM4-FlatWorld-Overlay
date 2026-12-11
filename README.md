@@ -22,7 +22,7 @@ It combines two independently toggleable features inside a single drop-in DLL wi
 
 ### Tab 1 — Flat World & Graphics
 - **World Curvature (`0%`–`150%`, default `5%`)** & **Flat Distance Before Curve (`0.50x`–`3.00x`, default `2.50x`)**: flattens or tones down the rolling globe curvature, with `GetScalarParameterValue` / `GetVectorParameterValue` hooks so battles and cutscenes never corrupt curvature.
-- **Curve Edge Fix (default: On)**: prevents distant cliffs, foliage, and props from disappearing near screen edges when flattening or reducing curvature (`0%`–`99%`) on curved overworld maps, using a low-cost asymmetric frustum hook + occlusion bounds margin so native UE5 frustum, foliage, and occlusion culling stay active for full FPS; turns itself off automatically indoors, at `100%`, and during *Monster Marathon*.
+- **Curve Edge Fix (default: On)**: prevents distant cliffs, foliage, and props from disappearing near screen edges when flattening or reducing curvature (`0%`–`99%`) on curved overworld maps, using a top-focused frustum hook + surgical distance-aware downward-only (`-Z`) HW & HZB occlusion bounds hooks (zero bloat on nearby foliage, zero upward/horizontal occlusion inflation) so native UE5 frustum, foliage, and occlusion culling stay active for maximum FPS; turns itself off automatically indoors, at `100%`, and during *Monster Marathon*.
 - **Terrain Full Detail (`LOD 0`, default: On)**: forces full terrain detail via `ULandscapeComponent::SetForcedLOD(0)` to eliminate distant terrain poking through cliffs (restores vanilla LOD when unchecked).
 - **Smooth Horizon Fog Opacity (`0%`–`200%`, default `15%`)** & **Fog Distance (`0.50x`–`6.00x`)**: event-driven native PostProcess hooks (`FogOpacity` / `GradientDistance` on `MID_PPMI_Depth_Fog_*`) with zero per-frame polling and zero flash on weather/zone transitions (`0%` disables depth & volumetric fog completely).
 - **Terrain Rim Lighting (`0%`–`100%`, default `0%`)**: reduces or removes pale horizon rim glow on distant terrain.
@@ -112,7 +112,7 @@ link /nologo /DLL /DEF:winhttp.def /OUT:"build\winhttp.dll" build\main.obj build
 | `overlay.h` / `overlay.cpp` | Frame-synced `ImDrawList` Field Monster Info Overlay renderer with custom vector family/storage/status icons & adaptive smoothing |
 | `third_party/imgui/` | [Dear ImGui](https://github.com/ocornut/imgui) (MIT License) — core + Win32 / DX11 / DX12 backends |
 | `third_party/minhook/` | [MinHook](https://github.com/TsudaKageyu/minhook) (BSD 2-Clause License) — x64 API detour library |
-| `winhttp_proxy.asm` | x64 MASM jump thunks forwarding all 92 `winhttp.dll` exports to `System32\winhttp.dll` |
+| `winhttp_proxy.asm` | x64 MASM jump thunks forwarding all 92 `winhttp.dll` exports to `System32\winhttp.dll`, plus surgical HW & HZB occlusion bounds hook stubs |
 | `winhttp.def` | DLL export definition table matching Windows `winhttp.dll` |
 | `DQM4FlatWorld.ini` | Reference configuration file with default values and comments |
 

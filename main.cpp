@@ -155,6 +155,71 @@ static std::atomic<bool>  g_OverlayEnabledFast{ true };
 static std::atomic<bool>  g_CurrentMapHasCurve{ false };
 static std::atomic<bool>  g_InMonsterMarathon{ false };
 static std::atomic<bool>  g_EdgeFixFast{ false };
+static std::atomic<bool>  g_OccHooksInstalled{ false };
+static std::atomic<float> g_OccPlaneDistFast{ 5000.0f };
+static std::atomic<float> g_OccCurveFactorFast{ 0.000006f };
+static float g_LiveVanillaPlaneDist  = 2500.0f;
+static float g_LiveVanillaCurveCoeff = 0.00012f;
+static float g_LiveVanillaTotalMult  = 1.0f;
+
+// Shared globals & MASM thunks for surgical distance-aware downward-only (-Z) HW + HZB occlusion hooks
+struct alignas(8) FBoxSphereBoundsD {
+    double OriginX, OriginY, OriginZ;
+    double ExtentX, ExtentY, ExtentZ;
+    double SphereRadius;
+};
+static_assert(sizeof(FBoxSphereBoundsD) == 0x38, "FBoxSphereBoundsD size mismatch");
+
+extern "C" {
+    volatile uint8_t g_OccHookActive = 0;
+    const float*     g_ExpandOccFloatPtr = nullptr;
+    void*            g_HwOccResume = nullptr;
+    void*            g_HzbOccResume = nullptr;
+    void OccHookHW();
+    void OccHookHZB();
+
+    const FBoxSphereBoundsD* __cdecl AdjustOcclusionBounds(
+        const FBoxSphereBoundsD* orig, const double* viewOrigin)
+    {
+        if (!orig || !viewOrigin) return orig;
+
+        const double dx = orig->OriginX - viewOrigin[0];
+        const double dy = orig->OriginY - viewOrigin[1];
+        const double distSq2D = dx * dx + dy * dy;
+
+        const double planeDist = static_cast<double>(g_OccPlaneDistFast.load(std::memory_order_relaxed));
+        const double effStart  = (planeDist > 500.0) ? (planeDist - 500.0) : 0.0;
+        const double maxReach  = effStart - orig->SphereRadius;
+        if (maxReach > 0.0 && distSq2D <= maxReach * maxReach) {
+            return orig; // Inside flat PlaneDistance zone: 0 cm bloat -> 100% vanilla HW + HZB occlusion!
+        }
+
+        const double dist = std::sqrt(distSq2D) + orig->SphereRadius;
+        if (dist <= effStart) return orig;
+
+        const double over = dist - effStart;
+        const double kFactor = static_cast<double>(g_OccCurveFactorFast.load(std::memory_order_relaxed));
+        // 1.75x safety factor covers camera-height curve boost; clamped to 35m max
+        double drop = 1.75 * kFactor * over * over;
+        if (drop < 50.0) return orig;
+        if (drop > 3500.0) drop = 3500.0;
+
+        // Downward-only (-Z) expansion:
+        //   Max.Z' = OriginZ + ExtentZ (0 cm upward sky bloat!)
+        //   Min.Z' = OriginZ - ExtentZ - drop (exact downward curve coverage!)
+        //   ExtentX, ExtentY untouched (0 cm horizontal bloat!)
+        const double halfDrop = 0.5 * drop;
+        static thread_local FBoxSphereBoundsD tlsBounds;
+        tlsBounds.OriginX      = orig->OriginX;
+        tlsBounds.OriginY      = orig->OriginY;
+        tlsBounds.OriginZ      = orig->OriginZ - halfDrop;
+        tlsBounds.ExtentX      = orig->ExtentX;
+        tlsBounds.ExtentY      = orig->ExtentY;
+        tlsBounds.ExtentZ      = orig->ExtentZ + halfDrop;
+        tlsBounds.SphereRadius = orig->SphereRadius + halfDrop;
+        return &tlsBounds;
+    }
+}
 
 static void SyncFastVisualFlagsLocked() {
     const bool active = g_ModActive && g_Cfg.Enabled;
@@ -169,6 +234,12 @@ static void SyncFastVisualFlagsLocked() {
         g_CurrentMapHasCurve.load(std::memory_order_relaxed) &&
         g_Cfg.CurveEdgeFix && (g_Cfg.CurveScale < 0.999f);
     g_EdgeFixFast.store(edgeFix, std::memory_order_relaxed);
+
+    const float effPlane = (std::max)(0.0f, g_LiveVanillaPlaneDist * g_Cfg.PlaneDistanceScale);
+    const float effK     = (std::max)(0.0f, g_LiveVanillaTotalMult * g_Cfg.CurveScale * g_LiveVanillaCurveCoeff);
+    g_OccPlaneDistFast.store(effPlane, std::memory_order_relaxed);
+    g_OccCurveFactorFast.store(effK, std::memory_order_relaxed);
+    g_OccHookActive = (edgeFix && g_OccHooksInstalled.load(std::memory_order_relaxed)) ? 1 : 0;
 }
 
 static bool HasIniKey(const wchar_t* section, const wchar_t* key) {
@@ -509,6 +580,23 @@ static bool InstallDetour(uint8_t* target, void* detour, size_t stolenLen, void*
     return true;
 }
 
+static bool InstallMidJump(uint8_t* target, void* detour, size_t stealLen) {
+    if (!target || !detour || stealLen < 14) return false;
+    DWORD oldProt = 0;
+    if (!VirtualProtect(target, stealLen, PAGE_EXECUTE_READWRITE, &oldProt)) return false;
+    target[0] = 0xFF;
+    target[1] = 0x25;
+    *reinterpret_cast<int32_t*>(target + 2) = 0;
+    *reinterpret_cast<uint64_t*>(target + 6) = reinterpret_cast<uint64_t>(detour);
+    for (size_t i = 14; i < stealLen; ++i) {
+        target[i] = 0x90;
+    }
+    DWORD dummy = 0;
+    VirtualProtect(target, stealLen, oldProt, &dummy);
+    FlushInstructionCache(GetCurrentProcess(), target, stealLen);
+    return true;
+}
+
 // =============================================================================
 // String Helpers
 // =============================================================================
@@ -731,13 +819,15 @@ static void ApplyCVarsOnGameThread(bool fogOnly = false, bool forceReapply = fal
         applyFloat(L"foliage.CullDistanceScale", vanFoliage * effScale, vanFoliage, false);
         applyFloat(L"grass.CullDistanceScale", vanGrass * effScale, vanGrass, false);
 
-        // Low-cost 3-layer Curve Edge Fix (keeps CPU FrustumCull, FoliageCull, and Hardware/HZB Occlusion ON!):
-        //   1) HookGetViewFrustumBounds asymmetrically widens perspective ViewFrustum + HISM cluster frustums
-        //   2) r.ExpandAllOcclusionTestedBBoxesAmount pads HW Occlusion Queries & HZB bboxes by 20m
-        //   3) r.CullInstances = 0 skips only the redundant GPU tight-[-1,+1] instance clip (which ignores ViewFrustum)
+        // Surgical Curve Edge Fix (v4.2.0):
+        //   1) HookGetViewFrustumBounds widens TOP plane (x3.00) while keeping Side/Bot tight (x1.05) -> ~90% less off-screen foliage!
+        //   2) OccHookHW + OccHookHZB expand occlusion bboxes ONLY downward (-Z) and ONLY beyond PlaneDistance
+        //      (0 cm bloat on nearby bamboo, 0 cm upward sky bloat, 0 cm X/Y bloat; leaves global ExpandAllOcclusionTestedBBoxesAmount=0!)
+        //   3) r.CullInstances = 0 skips tight GPU [-1,+1] clip for distant HISM trees near top edge
         const bool inMarathon  = g_InMonsterMarathon.load(std::memory_order_relaxed);
         const bool mapHasCurve = g_CurrentMapHasCurve.load(std::memory_order_relaxed);
         const bool edgeFix     = active && !inMarathon && mapHasCurve && cfg.CurveEdgeFix && (cfg.CurveScale < 0.999f);
+        const bool useFallbackGlobalOcc = edgeFix && !g_OccHooksInstalled.load(std::memory_order_relaxed);
 
         int   vanFoliageDisCull = getVanillaInt(L"foliage.DisableCull", 0);
         int   vanCullInst       = getVanillaInt(L"r.CullInstances", 1);
@@ -748,11 +838,13 @@ static void ApplyCVarsOnGameThread(bool fogOnly = false, bool forceReapply = fal
         applyInt(L"foliage.DisableCull", inf ? 1 : vanFoliageDisCull, vanFoliageDisCull);
         applyInt(L"r.Visibility.FrustumCull.Enabled", vanFrustumCull, vanFrustumCull);
         applyInt(L"r.AllowOcclusionQueries", vanOcclusion, vanOcclusion);
-        applyFloat(L"r.ExpandAllOcclusionTestedBBoxesAmount", edgeFix ? 2000.0f : vanExpandOcc, vanExpandOcc, false);
+        applyFloat(L"r.ExpandAllOcclusionTestedBBoxesAmount", useFallbackGlobalOcc ? 2000.0f : vanExpandOcc, vanExpandOcc, false);
         applyInt(L"r.CullInstances", edgeFix ? 0 : vanCullInst, vanCullInst);
 
-        // Distant shadows (keeps shadows visible on distant monsters, trees & scenery!)
-        float shadowDistMult = inf ? 6.0f : (effScale > 6.0f ? 6.0f : effScale);
+        // Distant shadows (keeps CSM sun shadows crisp on distant terrain/trees/monsters,
+        // while capping Per-Object inset shadows & sub-8px shadow maps to save GPU/VRAM in towns, castles & forests!)
+        float shadowDistMult = inf ? 5.0f : (std::min)(effScale, 5.0f);
+        float perObjMult     = inf ? 2.5f : (std::min)(effScale, 2.0f);
         float vanShadowDist  = getVanillaFloat(L"r.Shadow.DistanceScale", 1.0f);
         float vanRadiusThr   = getVanillaFloat(L"r.Shadow.RadiusThreshold", 0.01f);
         float vanPerObjScale = getVanillaFloat(L"r.Shadow.PerObjectCastDistanceRadiusScale", 10.0f);
@@ -763,11 +855,11 @@ static void ApplyCVarsOnGameThread(bool fogOnly = false, bool forceReapply = fal
         int   vanCascades    = getVanillaInt(L"r.Shadow.CSM.MaxCascades", 4);
 
         applyFloat(L"r.Shadow.DistanceScale", vanShadowDist * shadowDistMult, vanShadowDist, false);
-        applyFloat(L"r.Shadow.RadiusThreshold", inf ? 0.0f : (vanRadiusThr / effScale), vanRadiusThr, false);
-        applyInt(L"r.Shadow.MinResolution", inf ? 1 : (std::max)(1, (int)lroundf((float)vanMinRes / effScale)), vanMinRes);
-        applyInt(L"r.Shadow.FadeResolution", inf ? 1 : (std::max)(1, (int)lroundf((float)vanFadeRes / effScale)), vanFadeRes);
-        applyFloat(L"r.Shadow.PerObjectCastDistanceRadiusScale", vanPerObjScale * effScale, vanPerObjScale, false);
-        applyFloat(L"r.Shadow.PerObjectCastDistanceMin", vanPerObjMin * effScale, vanPerObjMin, false);
+        applyFloat(L"r.Shadow.RadiusThreshold", (std::max)(0.005f, vanRadiusThr / perObjMult), vanRadiusThr, false);
+        applyInt(L"r.Shadow.MinResolution", (std::max)(8, (int)lroundf((float)vanMinRes / perObjMult)), vanMinRes);
+        applyInt(L"r.Shadow.FadeResolution", (std::max)(16, (int)lroundf((float)vanFadeRes / perObjMult)), vanFadeRes);
+        applyFloat(L"r.Shadow.PerObjectCastDistanceRadiusScale", vanPerObjScale * perObjMult, vanPerObjScale, false);
+        applyFloat(L"r.Shadow.PerObjectCastDistanceMin", vanPerObjMin * perObjMult, vanPerObjMin, false);
         applyInt(L"r.Shadow.CSM.MaxCascades", (inf || effScale >= 2.0f) ? (std::max)(vanCascades, 4) : vanCascades, vanCascades);
         applyFloat(L"r.Shadow.CSM.TransitionScale", (inf || effScale >= 2.0f) ? (std::max)(vanCsmTrans, 2.0f) : vanCsmTrans, vanCsmTrans, false);
     }
@@ -1116,12 +1208,62 @@ static bool UpdatePrimComponentCull(void* obj, int32_t idx, int32_t serial, bool
     return false;
 }
 
-static int ApplyAllDistanceOverridesSafe(bool infiniteDraw, float drawScale, bool terrainFullDetail) {
+struct MatchedDistanceComp {
+    void*    obj    = nullptr;
+    void*    clsPtr = nullptr;
+    int32_t  idx    = -1;
+    int32_t  serial = 0;
+    CompKind kind   = CompKind::None;
+};
+
+static bool ScanDistanceSliceSafe(
+    FUObjectItem* chunk, int32_t baseIdx, int32_t& curI, int32_t endI,
+    uint32_t fnSM, uint32_t fnISM, uint32_t fnHCC, uint32_t fnLand,
+    void*& lastNoneCls, std::vector<MatchedDistanceComp>& outMatches)
+{
+    __try {
+        for (; curI < endI; ++curI) {
+            const FUObjectItem& item = chunk[curI];
+            void* obj = item.Object;
+            if (!obj || (item.Flags & 0x10200000)) continue;
+            void* clsPtr = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(obj) + 0x10);
+            if (!clsPtr || clsPtr == lastNoneCls) continue;
+
+            const uint32_t clsNameIdx = *reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(clsPtr) + 0x18);
+            CompKind kind = CompKind::None;
+            auto cit = g_ClassKindCache.find(clsPtr);
+            if (cit != g_ClassKindCache.end() && cit->second.nameIdx == clsNameIdx) {
+                kind = cit->second.kind;
+            } else {
+                kind = SafeClassifyUClass(clsPtr, fnSM, fnISM, fnHCC, fnLand);
+                g_ClassKindCache[clsPtr] = CachedCompClassKind{ clsNameIdx, kind };
+            }
+
+            if (kind == CompKind::None) {
+                lastNoneCls = clsPtr;
+                continue;
+            }
+
+            const uint32_t objFlags = *reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(obj) + 0x08);
+            if ((objFlags & 0x00000030u) != 0) continue; // Skip CDO / Archetype
+
+            outMatches.push_back(MatchedDistanceComp{ obj, clsPtr, baseIdx + curI, item.SerialNumber, kind });
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+static int ApplyAllDistanceOverridesSafe(bool infiniteDraw, float drawScale, bool terrainFullDetail, int32_t startIdx = 0) {
     if (!g_UObjectChunksPtr || !g_UObjectNumPtr || !g_NameCtor) return 0;
     int32_t numElements = *g_UObjectNumPtr;
     FUObjectItem** chunks = reinterpret_cast<FUObjectItem**>(*g_UObjectChunksPtr);
     if (!chunks || numElements <= 0 || numElements > 4000000) return 0;
     g_LastSeenUObjectNum = numElements;
+
+    if (startIdx < 0) startIdx = 0;
+    if (startIdx >= numElements) return 0;
 
     static uint32_t fnSM = 0, fnISM = 0, fnHCC = 0, fnLand = 0;
     if (fnSM == 0 && fnISM == 0) {
@@ -1136,33 +1278,45 @@ static int ApplyAllDistanceOverridesSafe(bool infiniteDraw, float drawScale, boo
         fnLand = static_cast<uint32_t>(clsLand & 0xFFFFFFFFULL);
     }
 
+    std::vector<MatchedDistanceComp> matches;
+    matches.reserve(startIdx == 0 ? 4096 : 256);
+
+    const int32_t firstChunk = startIdx >> 16;
+    const int32_t lastChunk  = (numElements - 1) >> 16;
+    for (int32_t c = firstChunk; c <= lastChunk; ++c) {
+        FUObjectItem* chunk = chunks[c];
+        if (!chunk) continue;
+        const int32_t baseIdx = c << 16;
+        const int32_t localStart = (c == firstChunk) ? (startIdx & 0xFFFF) : 0;
+        const int32_t localEnd   = (std::min)(65536, numElements - baseIdx);
+        void* lastNoneCls = nullptr;
+        for (int32_t s = localStart; s < localEnd; s += 256) {
+            const int32_t e = (std::min)(s + 256, localEnd);
+            int32_t curI = s;
+            int faults = 0;
+            while (curI < e && faults < 8) {
+                if (ScanDistanceSliceSafe(chunk, baseIdx, curI, e, fnSM, fnISM, fnHCC, fnLand, lastNoneCls, matches)) {
+                    break;
+                }
+                ++curI;
+                ++faults;
+            }
+        }
+    }
+
     int cntSM = 0, cntISM = 0, cntIsmPrim = 0, cntHCC = 0, cntLand = 0;
     std::unordered_map<uint64_t, int> subclassCounts;
+    const bool logSummary = (!g_LoggedSubclassSummary && startIdx == 0);
 
-    for (int32_t idx = 0; idx < numElements; ++idx) {
-        void* obj = nullptr;
-        int32_t serial = 0;
-        if (!SafeGetUObjectWithSerialAt(chunks, idx, &obj, &serial)) continue;
+    for (const auto& m : matches) {
+        void* obj        = m.obj;
+        const int32_t idx    = m.idx;
+        const int32_t serial = m.serial;
+        const CompKind kind  = m.kind;
 
-        void* clsPtr = nullptr;
-        uint32_t clsNameIdx = 0;
-        if (!SafeReadUObjectClassAndName(obj, &clsPtr, &clsNameIdx)) continue;
-
-        CompKind kind = CompKind::None;
-        auto cit = g_ClassKindCache.find(clsPtr);
-        if (cit != g_ClassKindCache.end() && cit->second.nameIdx == clsNameIdx) {
-            kind = cit->second.kind;
-        } else {
-            kind = SafeClassifyUClass(clsPtr, fnSM, fnISM, fnHCC, fnLand);
-            g_ClassKindCache[clsPtr] = CachedCompClassKind{ clsNameIdx, kind };
-        }
-
-        if (kind == CompKind::None) continue;
-        if (!SafeIsNonCdoUObject(obj)) continue;
-
-        if (!g_LoggedSubclassSummary) {
+        if (logSummary) {
             uint64_t cfn = 0;
-            if (SafeReadUObjectFName(clsPtr, &cfn)) subclassCounts[cfn]++;
+            if (SafeReadUObjectFName(m.clsPtr, &cfn)) subclassCounts[cfn]++;
         }
 
         // 0. ULandscapeComponent (Terrain Full Detail -> ForcedLOD = 0)
@@ -2145,12 +2299,18 @@ static void ScanFieldUiChunkSafe(
     }
 }
 
+static int32_t g_LastFieldUiScanObjNum = 0;
+
 static void RefreshFieldUiWidgetsSafe() {
     if (!g_UObjectChunksPtr || !g_UObjectNumPtr || !g_NameCtor) return;
 
-    uint64_t fnFieldHud = 0;
-    g_NameCtor(&fnFieldHud, L"W_Field_C", 0);
-    const uint32_t cmpFieldHud = static_cast<uint32_t>(fnFieldHud & 0xFFFFFFFFULL);
+    // Cache FName indices once resolved (FNames never unload in UE5!)
+    static uint32_t cmpFieldHud = 0;
+    if (cmpFieldHud == 0) {
+        uint64_t fnFieldHud = 0;
+        g_NameCtor(&fnFieldHud, L"W_Field_C", 0);
+        cmpFieldHud = static_cast<uint32_t>(fnFieldHud & 0xFFFFFFFFULL);
+    }
 
     static const wchar_t* kBlockingClasses[] = {
         L"W_MenuMain_C",
@@ -2168,16 +2328,19 @@ static void RefreshFieldUiWidgetsSafe() {
         L"W_ExpeditionMinigame_Result_C"
     };
     constexpr int kNumBlocking = static_cast<int>(_countof(kBlockingClasses));
-    uint32_t cmpBlock[kNumBlocking] = { 0 };
+    static uint32_t cmpBlock[kNumBlocking] = { 0 };
     for (int i = 0; i < kNumBlocking; ++i) {
-        uint64_t fn = 0;
-        g_NameCtor(&fn, kBlockingClasses[i], 0);
-        cmpBlock[i] = static_cast<uint32_t>(fn & 0xFFFFFFFFULL);
+        if (cmpBlock[i] == 0) {
+            uint64_t fn = 0;
+            g_NameCtor(&fn, kBlockingClasses[i], 0);
+            cmpBlock[i] = static_cast<uint32_t>(fn & 0xFFFFFFFFULL);
+        }
     }
 
     int32_t numElements = *g_UObjectNumPtr;
     FUObjectItem** chunks = reinterpret_cast<FUObjectItem**>(*g_UObjectChunksPtr);
     if (!chunks || numElements <= 0 || numElements > 4000000) return;
+    g_LastFieldUiScanObjNum = numElements;
 
     g_CachedFieldHudWidget = {};
     g_CachedBlockingWidgets.clear();
@@ -2203,9 +2366,12 @@ static void UpdateOverlayFieldAllowedOnGameThread() {
     g_LastFieldStateCheckTick = now;
 
     // Fast-path: while W_Field_C is cached & alive, we only need a 50ns visibility check (no GUObjectArray scan!).
-    // Rescan GUObjectArray only every 2.5s while alive, or every 1.0s when searching for W_Field_C (e.g. title/loading).
+    // When overlay is idle and W_Field_C is alive, only rescan every 5s (or earlier if UObject count grew significantly).
     bool hudAlive = SafeVerifyWidgetAlive(g_CachedFieldHudWidget);
-    const ULONGLONG rescanInterval = hudAlive ? 2500ULL : 1000ULL;
+    const bool ovlActive = IsMonsterOverlayActive();
+    const int32_t curObjNum = g_UObjectNumPtr ? *g_UObjectNumPtr : 0;
+    const bool objCountJumped = (curObjNum > g_LastFieldUiScanObjNum + 64);
+    const ULONGLONG rescanInterval = !hudAlive ? 1000ULL : (ovlActive ? 2000ULL : (objCountJumped ? 2500ULL : 5000ULL));
     if ((now - g_LastFieldStateScanTick) >= rescanInterval) {
         g_LastFieldStateScanTick = now;
         RefreshFieldUiWidgetsSafe();
@@ -2476,11 +2642,14 @@ static void __fastcall HookGetViewFrustumBounds(
         const double w2 = viewProjMatrix[11];
         const double wLenSq = w0 * w0 + w1 * w1 + w2 * w2;
         if (std::isfinite(wLenSq) && wLenSq >= 1e-4) {
-            constexpr double kSideLim = 1.50;
+            // World curvature only bends distant geometry DOWNWARD (-Z), so objects can only
+            // enter the viewport through the TOP plane. Keep Side/Bot tight (1.05) to eliminate
+            // ~90% of off-screen left/right/bottom foliage waste (especially on Ultrawide!).
+            constexpr double kSideLim = 1.05;
             constexpr double kTopLim  = 3.00;
-            constexpr double kBotLim  = -1.40;
-            constexpr double kMidY    = 0.5 * (kTopLim + kBotLim); // +0.80
-            constexpr double kHalfY   = 0.5 * (kTopLim - kBotLim); //  2.20
+            constexpr double kBotLim  = -1.05;
+            constexpr double kMidY    = 0.5 * (kTopLim + kBotLim);
+            constexpr double kHalfY   = 0.5 * (kTopLim - kBotLim);
 
             alignas(16) double m2[16];
             for (int r = 0; r < 4; ++r) {
@@ -2537,14 +2706,53 @@ static bool SafeIsWidgetVisible(void* widget) {
     }
 }
 
+static void ScanMarathonSliceSafe(
+    FUObjectItem* chunk, int32_t startI, int32_t endI,
+    uint32_t cmpActor, const uint32_t* cmpScreens,
+    void*& lastMissCls, int& actorCount, int& shownCount)
+{
+    __try {
+        for (int32_t i = startI; i < endI; ++i) {
+            const FUObjectItem& item = chunk[i];
+            void* obj = item.Object;
+            if (!obj || (item.Flags & 0x10200000)) continue;
+            void* cls = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(obj) + 0x10);
+            if (!cls || cls == lastMissCls) continue;
+            const uint32_t cmp = *reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(cls) + 0x18);
+
+            if (cmp == cmpActor) {
+                const uint32_t objFlags = *reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(obj) + 0x08);
+                if ((objFlags & 0x00000030u) == 0) ++actorCount;
+                continue;
+            }
+            bool matchedScreen = false;
+            for (int k = 0; k < 5; ++k) {
+                if (cmpScreens[k] != 0 && cmp == cmpScreens[k]) {
+                    matchedScreen = true;
+                    const uint32_t objFlags = *reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(obj) + 0x08);
+                    if ((objFlags & 0x00000030u) == 0 && SafeIsWidgetVisible(obj) && SafeIsWidgetInViewport(obj)) {
+                        ++shownCount;
+                    }
+                    break;
+                }
+            }
+            if (!matchedScreen) lastMissCls = cls;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+
 // Returns true if g_InMonsterMarathon state changed
 static bool CheckMonsterMarathonSafe() {
     if (!g_UObjectChunksPtr || !g_UObjectNumPtr || !g_NameCtor) return false;
 
     // Zero-cost fast path: FNAME_Find (0) returns 0 if the DLC minigame class was never loaded!
-    uint64_t fnActor = 0;
-    g_NameCtor(&fnActor, L"BP_ExpeditionMinigame_C", 0);
-    uint32_t cmpActor = static_cast<uint32_t>(fnActor & 0xFFFFFFFFULL);
+    // Once resolved, cache all 6 FName indices so we never hit UE5's global FName table again.
+    static uint32_t cmpActor = 0;
+    if (cmpActor == 0) {
+        uint64_t fnActor = 0;
+        g_NameCtor(&fnActor, L"BP_ExpeditionMinigame_C", 0);
+        cmpActor = static_cast<uint32_t>(fnActor & 0xFFFFFFFFULL);
+    }
     if (cmpActor == 0) {
         if (g_InMonsterMarathon.load(std::memory_order_relaxed)) {
             g_InMonsterMarathon.store(false, std::memory_order_relaxed);
@@ -2564,11 +2772,13 @@ static bool CheckMonsterMarathonSafe() {
         L"W_ExpeditionMinigame_Result_Acquisition_C",
         L"W_ExpeditionMinigame_AcquiredItems_C"
     };
-    uint32_t cmpScreens[5] = { 0 };
+    static uint32_t cmpScreens[5] = { 0 };
     for (int k = 0; k < 5; ++k) {
-        uint64_t fn = 0;
-        g_NameCtor(&fn, kScreenClasses[k], 0);
-        cmpScreens[k] = static_cast<uint32_t>(fn & 0xFFFFFFFFULL);
+        if (cmpScreens[k] == 0) {
+            uint64_t fn = 0;
+            g_NameCtor(&fn, kScreenClasses[k], 0);
+            cmpScreens[k] = static_cast<uint32_t>(fn & 0xFFFFFFFFULL);
+        }
     }
 
     int32_t numElements = *g_UObjectNumPtr;
@@ -2577,24 +2787,15 @@ static bool CheckMonsterMarathonSafe() {
 
     int actorCount = 0;
     int shownCount = 0;
-    for (int32_t idx = 0; idx < numElements; ++idx) {
-        void* obj = nullptr;
-        if (!SafeGetUObjectAt(chunks, idx, &obj)) continue;
-        uint64_t clsName = 0;
-        if (!SafeReadUObjectClassFName(obj, &clsName)) continue;
-        uint32_t cmp = static_cast<uint32_t>(clsName & 0xFFFFFFFFULL);
-
-        if (cmp == cmpActor) {
-            if (SafeIsNonCdoUObject(obj)) ++actorCount;
-            continue;
-        }
-        for (int k = 0; k < 5; ++k) {
-            if (cmpScreens[k] != 0 && cmp == cmpScreens[k]) {
-                if (SafeIsNonCdoUObject(obj) && SafeIsWidgetVisible(obj) && SafeIsWidgetInViewport(obj)) {
-                    ++shownCount;
-                }
-                break;
-            }
+    const int32_t numChunks = (numElements + 65535) >> 16;
+    for (int32_t c = 0; c < numChunks; ++c) {
+        FUObjectItem* chunk = chunks[c];
+        if (!chunk) continue;
+        const int32_t count = (std::min)(65536, numElements - (c << 16));
+        void* lastMissCls = nullptr;
+        for (int32_t s = 0; s < count; s += 256) {
+            const int32_t e = (std::min)(s + 256, count);
+            ScanMarathonSliceSafe(chunk, s, e, cmpActor, cmpScreens, lastMissCls, actorCount, shownCount);
         }
     }
 
@@ -2849,6 +3050,35 @@ static void __fastcall HookPPSetWeight(void* mgr, void** ppCompPtr, void* nameSt
     }
 }
 
+struct MatchedPP {
+    void*  obj    = nullptr;
+    size_t arrOff = 0;
+};
+
+static void ScanPostProcessSliceSafe(
+    FUObjectItem* chunk, int32_t startI, int32_t endI,
+    uint32_t fnPPV, uint32_t fnPPC, void*& lastMissCls, std::vector<MatchedPP>& outMatches)
+{
+    __try {
+        for (int32_t i = startI; i < endI; ++i) {
+            const FUObjectItem& item = chunk[i];
+            void* obj = item.Object;
+            if (!obj || (item.Flags & 0x10200000)) continue;
+            void* cls = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(obj) + 0x10);
+            if (!cls || cls == lastMissCls) continue;
+            const uint32_t cmp = *reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(cls) + 0x18);
+
+            if (fnPPV != 0 && cmp == fnPPV) {
+                outMatches.push_back(MatchedPP{ obj, 0x2F0 + 0x750 });
+            } else if (fnPPC != 0 && cmp == fnPPC) {
+                outMatches.push_back(MatchedPP{ obj, 0x250 + 0x750 });
+            } else {
+                lastMissCls = cls;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+
 static int ApplyPostProcessOverridesSafe(float fogOpacity, float fogDist, float dofScale) {
     if (!g_UObjectChunksPtr || !g_UObjectNumPtr || !g_NameCtor) return 0;
     int32_t numElements = *g_UObjectNumPtr;
@@ -2865,28 +3095,25 @@ static int ApplyPostProcessOverridesSafe(float fogOpacity, float fogDist, float 
     }
     if (fnPPV == 0 && fnPPC == 0) return 0;
 
-    int touched = 0;
+    std::vector<MatchedPP> matches;
+    matches.reserve(32);
 
-    for (int32_t idx = 0; idx < numElements; ++idx) {
-        void* obj = nullptr;
-        if (!SafeGetUObjectAt(chunks, idx, &obj)) continue;
-
-        uint64_t clsName = 0;
-        if (!SafeReadUObjectClassFName(obj, &clsName)) continue;
-
-        uint32_t cmp = static_cast<uint32_t>(clsName & 0xFFFFFFFFULL);
-        size_t arrOff = 0;
-        if (fnPPV != 0 && cmp == fnPPV) {
-            arrOff = 0x2F0 + 0x750; // APostProcessVolume::Settings.WeightedBlendables.Array (+0xA40)
-        } else if (fnPPC != 0 && cmp == fnPPC) {
-            arrOff = 0x250 + 0x750; // UPostProcessComponent::Settings.WeightedBlendables.Array (+0x9A0)
-        } else {
-            continue;
+    const int32_t numChunks = (numElements + 65535) >> 16;
+    for (int32_t c = 0; c < numChunks; ++c) {
+        FUObjectItem* chunk = chunks[c];
+        if (!chunk) continue;
+        const int32_t count = (std::min)(65536, numElements - (c << 16));
+        void* lastMissCls = nullptr;
+        for (int32_t s = 0; s < count; s += 256) {
+            const int32_t e = (std::min)(s + 256, count);
+            ScanPostProcessSliceSafe(chunk, s, e, fnPPV, fnPPC, lastMissCls, matches);
         }
-
-        touched += ApplyBlendablesOnPP(obj, arrOff, fogOpacity, fogDist, dofScale);
     }
 
+    int touched = 0;
+    for (const auto& m : matches) {
+        touched += ApplyBlendablesOnPP(m.obj, m.arrOff, fogOpacity, fogDist, dofScale);
+    }
     return touched;
 }
 
@@ -2948,6 +3175,35 @@ static std::unordered_map<void*, std::unordered_map<uint64_t, FLinearColor>> g_L
 static std::unordered_set<uint64_t> g_LoggedVecParams;
 static std::unordered_set<void*> g_InitializedInstances;
 static std::unordered_map<void*, TrackedMpcInst> g_TrackedInstances; // GC-safe tracked MPC instances
+
+// Lock-free fast-path cache of active tracked MPC instances (typically 1-3 alive at once)
+static constexpr int kTrackedFastSlots = 8;
+static std::atomic<void*> g_TrackedFastPtrs[kTrackedFastSlots]{};
+static std::atomic<bool>  g_TrackedFastOverflow{ false };
+
+static void SyncTrackedFastCacheLocked() {
+    int i = 0;
+    for (const auto& kv : g_TrackedInstances) {
+        if (i < kTrackedFastSlots) {
+            g_TrackedFastPtrs[i].store(kv.first, std::memory_order_relaxed);
+            ++i;
+        }
+    }
+    const bool overflow = (static_cast<int>(g_TrackedInstances.size()) > kTrackedFastSlots);
+    for (; i < kTrackedFastSlots; ++i) {
+        g_TrackedFastPtrs[i].store(nullptr, std::memory_order_relaxed);
+    }
+    g_TrackedFastOverflow.store(overflow, std::memory_order_release);
+}
+
+static bool IsLikelyTrackedInstanceFast(void* inst) {
+    if (!inst) return false;
+    if (g_TrackedFastOverflow.load(std::memory_order_acquire)) return true;
+    for (int i = 0; i < kTrackedFastSlots; ++i) {
+        if (g_TrackedFastPtrs[i].load(std::memory_order_relaxed) == inst) return true;
+    }
+    return false;
+}
 
 static std::atomic<bool> g_PendingReapplyMPC{ false };
 static std::atomic<bool> g_PendingReapplyFog{ false };
@@ -3031,6 +3287,7 @@ static void RegisterTrackedInstanceLocked(void* inst) {
     TrackedMpcInst meta{};
     if (SafeCaptureTrackedMeta(inst, &meta)) {
         g_TrackedInstances.emplace(inst, meta);
+        SyncTrackedFastCacheLocked();
     }
 }
 
@@ -3229,17 +3486,40 @@ static bool ComputeMapHasCurveLocked(const MpcCollectionInfo& info, const std::u
 
 static void UpdateMapHasCurveLocked(const MpcCollectionInfo& info, const std::unordered_map<uint64_t, float>& vanMap) {
     if (info.kind != MpcKind::FieldCurve) return;
+
+    // Sync live vanilla PlaneDistance, CurveCoefficient, and TotalOffsetMultiplier for surgical -Z occlusion hook
+    bool paramsChanged = false;
+    for (const auto& pd : info.scalars) {
+        auto vit = vanMap.find(pd.fname);
+        const float val = (vit != vanMap.end()) ? vit->second : pd.defaultValue;
+        if (pd.name == L"PlaneDistance" && val >= 0.0f && fabsf(val - g_LiveVanillaPlaneDist) > 1.0f) {
+            g_LiveVanillaPlaneDist = val;
+            paramsChanged = true;
+        } else if (pd.name == L"CurveCoefficient" && val >= 0.0f && fabsf(val - g_LiveVanillaCurveCoeff) > 1e-7f) {
+            g_LiveVanillaCurveCoeff = val;
+            paramsChanged = true;
+        } else if (pd.role == ScalarRole::TotalOffsetMult && val >= 0.0f && fabsf(val - g_LiveVanillaTotalMult) > 0.001f) {
+            g_LiveVanillaTotalMult = val;
+            paramsChanged = true;
+        }
+    }
+
     const bool hasCurve = ComputeMapHasCurveLocked(info, vanMap);
-    if (g_CurrentMapHasCurve.exchange(hasCurve, std::memory_order_relaxed) != hasCurve) {
+    const bool curveStateChanged = (g_CurrentMapHasCurve.exchange(hasCurve, std::memory_order_relaxed) != hasCurve);
+    if (curveStateChanged || paramsChanged) {
         SyncFastVisualFlagsLocked();
+    }
+    if (curveStateChanged) {
         g_PendingCVars.store(true, std::memory_order_relaxed);
-        LogMsg("Map curve state: %s (CurveEdgeFix %s)",
+        LogMsg("Map curve state: %s (CurveEdgeFix %s | PlaneDist=%.0f CurveCoeff=%.6f)",
             hasCurve ? "CURVED" : "FLAT/INDOOR",
-            g_EdgeFixFast.load(std::memory_order_relaxed) ? "ON" : "OFF");
+            g_EdgeFixFast.load(std::memory_order_relaxed) ? "ON" : "OFF",
+            g_LiveVanillaPlaneDist, g_LiveVanillaCurveCoeff);
     }
 }
 
 static void EvictDeadTrackedInstancesLocked() {
+    bool changed = false;
     for (auto it = g_TrackedInstances.begin(); it != g_TrackedInstances.end(); ) {
         if (!SafeIsTrackedInstanceAlive(it->second)) {
             void* deadPtr = it->first;
@@ -3250,9 +3530,13 @@ static void EvictDeadTrackedInstancesLocked() {
             g_LastAppliedVectors.erase(deadPtr);
             g_InitializedInstances.erase(deadPtr);
             it = g_TrackedInstances.erase(it);
+            changed = true;
         } else {
             ++it;
         }
+    }
+    if (changed) {
+        SyncTrackedFastCacheLocked();
     }
 }
 
@@ -3340,7 +3624,7 @@ static void ApplyAllOverridesToInstance(void* inst, bool forceAll = false) {
 
 static bool __fastcall HookGetScalarParameterValue(void* inst, uint64_t paramName, float* outValue) {
     bool ok = g_OrigGetScalar(inst, paramName, outValue);
-    if (!ok || !inst || !outValue || g_InOurOverride) {
+    if (!ok || !inst || !outValue || g_InOurOverride || !IsLikelyTrackedInstanceFast(inst)) {
         return ok;
     }
 
@@ -3359,7 +3643,7 @@ static bool __fastcall HookGetScalarParameterValue(void* inst, uint64_t paramNam
 
 static bool __fastcall HookGetVectorParameterValue(void* inst, uint64_t paramName, FLinearColor* outValue) {
     bool ok = g_OrigGetVector(inst, paramName, outValue);
-    if (!ok || !inst || !outValue || g_InOurOverride) {
+    if (!ok || !inst || !outValue || g_InOurOverride || !IsLikelyTrackedInstanceFast(inst)) {
         return ok;
     }
 
@@ -3425,7 +3709,9 @@ static bool __fastcall HookSetScalarParameterValue(void* inst, uint64_t paramNam
 
             auto rit = info->scalarRoles.find(paramName);
             if (rit != info->scalarRoles.end()) {
-                if (rit->second == ScalarRole::TotalOffsetMult || rit->second == ScalarRole::CurveCoeff) {
+                if (rit->second == ScalarRole::TotalOffsetMult ||
+                    rit->second == ScalarRole::CurveCoeff ||
+                    rit->second == ScalarRole::PlaneDist) {
                     UpdateMapHasCurveLocked(*info, g_VanillaValues[inst]);
                 }
                 float overridden = value;
@@ -3468,10 +3754,11 @@ static void __fastcall HookUpdateRenderState(void* inst, uint8_t bRecreateUnifor
         ApplyAllOverridesToInstance(inst, true);
     }
 
-    // Zero-cost Monster Marathon DLC check (every 500ms; returns in <50ns unless DLC minigame is loaded)
+    // Low-cost Monster Marathon DLC check (every 500ms during marathon, every 2500ms outside; <50ns if DLC unloaded)
     {
         ULONGLONG nowM = GetTickCount64();
-        if ((nowM - g_LastMarathonCheckTick) >= 500) {
+        const ULONGLONG marathonInterval = g_InMonsterMarathon.load(std::memory_order_relaxed) ? 500ULL : 2500ULL;
+        if ((nowM - g_LastMarathonCheckTick) >= marathonInterval) {
             g_LastMarathonCheckTick = nowM;
             if (CheckMonsterMarathonSafe()) {
                 {
@@ -3551,12 +3838,13 @@ static void __fastcall HookUpdateRenderState(void* inst, uint8_t bRecreateUnifor
         }
     }
 
-    // Lock-free fast-path: only lock & rescan if >3s elapsed AND >400 new UObjects streamed in
+    // Lock-free fast-path: only lock & incrementally scan newly streamed UObjects [prevNum .. curNum)
     if (g_UObjectNumPtr) {
         ULONGLONG now = GetTickCount64();
         if ((now - g_LastSublevelRescanTick) >= 3000) {
-            int32_t curNum = *g_UObjectNumPtr;
-            if (curNum > g_LastSeenUObjectNum + 400) {
+            const int32_t prevNum = g_LastSeenUObjectNum;
+            const int32_t curNum  = *g_UObjectNumPtr;
+            if (curNum > prevNum + 400) {
                 g_LastSublevelRescanTick = now;
                 bool active = false, infDraw = false, fullTerrain = false;
                 float dScale = 1.0f;
@@ -3568,7 +3856,9 @@ static void __fastcall HookUpdateRenderState(void* inst, uint8_t bRecreateUnifor
                     dScale      = active ? g_Cfg.DrawDistanceScale : 1.0f;
                 }
                 if (active && (infDraw || dScale > 1.01f || fullTerrain)) {
-                    ApplyAllDistanceOverridesSafe(infDraw, dScale, fullTerrain);
+                    ApplyAllDistanceOverridesSafe(infDraw, dScale, fullTerrain, prevNum);
+                } else {
+                    g_LastSeenUObjectNum = curNum;
                 }
             }
         }
@@ -3649,7 +3939,7 @@ static DWORD WINAPI ModWorkerThread(LPVOID) {
     // Open log file with read-sharing so it can be inspected while the game runs
     g_LogFile = _wfsopen(g_LogPath, L"w", _SH_DENYWR);
     LogMsg("============================================================");
-    LogMsg("DQM4 Flat World & Monster Overlay v4.0.1 starting...");
+    LogMsg("DQM4 Flat World & Monster Overlay v4.2.0 starting...");
 
     LoadConfig();
     if (!g_Cfg.Enabled) {
@@ -3768,6 +4058,26 @@ static DWORD WINAPI ModWorkerThread(LPVOID) {
         0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x18, 0x55, 0x56, 0x57,
         0x48, 0x81, 0xEC, 0xA0, 0x00, 0x00, 0x00,
         0x0F, 0x29, 0x70, 0xD8, 0x48, 0x8D, 0xB1, 0xD4, 0x00, 0x00, 0x00
+    };
+    // HW Occlusion bounds load (exe+0x2C02D4F, 17-byte clean jump-target block)
+    const int16_t patOccHW[] = {
+        0x44, 0x0F, 0x10, 0x09,
+        0xF3, 0x44, 0x0F, 0x10, 0x25, -1, -1, -1, -1,
+        0x45, 0x0F, 0x5A, 0xE4,
+        0x41, 0x0F, 0x28, 0xF9,
+        0x41, 0x0F, 0x28, 0xF1,
+        0xF2, 0x44, 0x0F, 0x58, 0xE0,
+        0x66, 0x41, 0x0F, 0x15, 0xF9
+    };
+    // HZB Occlusion bounds load (exe+0x2C03B95, 17-byte clean jump-target block)
+    const int16_t patOccHZB[] = {
+        0x44, 0x0F, 0x10, 0x11,
+        0xF3, 0x44, 0x0F, 0x10, 0x1D, -1, -1, -1, -1,
+        0x45, 0x0F, 0x5A, 0xDB,
+        0x41, 0x0F, 0x28, 0xFA,
+        0x41, 0x0F, 0x28, 0xCA,
+        0xF2, 0x41, 0x0F, 0x5C, 0x4E, 0x50,
+        0xF2, 0x44, 0x0F, 0x58, 0xD8
     };
     const int16_t patWidgetIsVisible[] = {
         0x40, 0x57, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x8D, 0x54, 0x24, 0x20,
@@ -3897,6 +4207,8 @@ static DWORD WINAPI ModWorkerThread(LPVOID) {
     uint8_t* addrLandSetForced   = PatternScan(codeSec, patLandSetForcedLOD, _countof(patLandSetForcedLOD));
     uint8_t* addrGetCameraView   = PatternScan(codeSec, patGetCameraView,    _countof(patGetCameraView));
     uint8_t* addrGetViewFrustum  = PatternScan(codeSec, patGetViewFrustumBounds, _countof(patGetViewFrustumBounds));
+    uint8_t* addrOccHW           = PatternScan(codeSec, patOccHW,                _countof(patOccHW));
+    uint8_t* addrOccHZB          = PatternScan(codeSec, patOccHZB,               _countof(patOccHZB));
     uint8_t* addrWidgetIsVisible = PatternScan(codeSec, patWidgetIsVisible,    _countof(patWidgetIsVisible));
     uint8_t* addrExecInViewport  = PatternScan(codeSec, patExecIsInViewport,   _countof(patExecIsInViewport));
     uint8_t* addrTextToString    = PatternScan(codeSec, patTextToString,       _countof(patTextToString));
@@ -4069,6 +4381,23 @@ static DWORD WINAPI ModWorkerThread(LPVOID) {
             LogMsg("Resolved & hooked GetViewFrustumBounds:    exe+0x%llX", rva(addrGetViewFrustum));
         }
     }
+    if (addrOccHW && addrOccHZB) {
+        g_ExpandOccFloatPtr = reinterpret_cast<const float*>(
+            ResolveRel32(addrOccHW + 13, *reinterpret_cast<const int32_t*>(addrOccHW + 9)));
+        g_HwOccResume  = addrOccHW  + 17;
+        g_HzbOccResume = addrOccHZB + 17;
+        if (g_ExpandOccFloatPtr &&
+            InstallMidJump(addrOccHW,  (void*)OccHookHW,  17) &&
+            InstallMidJump(addrOccHZB, (void*)OccHookHZB, 17)) {
+            g_OccHooksInstalled.store(true, std::memory_order_relaxed);
+            {
+                std::lock_guard<std::mutex> lock(g_StateMutex);
+                SyncFastVisualFlagsLocked();
+            }
+            LogMsg("Resolved & hooked Surgical -Z Occlusion:   HW=exe+0x%llX HZB=exe+0x%llX (CVar=exe+0x%llX)",
+                rva(addrOccHW), rva(addrOccHZB), rva((void*)g_ExpandOccFloatPtr));
+        }
+    }
 
     LogMsg("Hooks installed successfully! Ready for gameplay.");
     LogMsg("Hotkeys: F9 / L3+RB = Settings Menu  |  LB / Left Alt = Monster Info Overlay");
@@ -4124,6 +4453,7 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID) {
         HANDLE hThread = CreateThread(nullptr, 0, ModWorkerThread, nullptr, 0, nullptr);
         if (hThread) CloseHandle(hThread);
     } else if (fdwReason == DLL_PROCESS_DETACH) {
+        g_OccHookActive = 0;
         ShutdownRenderHook();
         ShutdownMonsterOverlay();
         ShutdownSettingsWindow();

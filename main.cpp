@@ -325,7 +325,91 @@ static ModConfig ReadConfigFromIni() {
     return c;
 }
 
+static void WriteDefaultIniIfMissing() {
+    if (GetFileAttributesW(g_IniPath) != INVALID_FILE_ATTRIBUTES) return;
+    FILE* f = _wfsopen(g_IniPath, L"wb", _SH_DENYWR);
+    if (!f) return;
+    static const char kDefaultIni[] =
+        "; =============================================================================\r\n"
+        "; DQM4 Flat World & Monster Overlay Mod v4.2.2 - Configuration\r\n"
+        "; Dragon Quest Monsters: The Withered World (PC / Steam / Steam Deck)\r\n"
+        "; =============================================================================\r\n"
+        "; In-game menu:\r\n"
+        ";   Press F9 (or your custom MenuKey below) or L3 + RB (controller) to open/close.\r\n"
+        ";   Hold/tap LB (Run 2) or Left Alt to show overhead field monster info.\r\n"
+        "; =============================================================================\r\n"
+        "\r\n"
+        "[Settings]\r\n"
+        "; Enable mod on startup (1 = enabled, 0 = vanilla)\r\n"
+        "Enabled=1\r\n"
+        "\r\n"
+        "; Keyboard shortcut to open/close the in-game settings menu (default: F9)\r\n"
+        "; Supported names: F1-F24, Insert, Delete, Home, End, PageUp, PageDown, Pause,\r\n"
+        ";                  ScrollLock, Tilde, Num0-Num9, A-Z, 0-9, None, or hex VK (e.g. 0x79)\r\n"
+        "MenuKey=F9\r\n"
+        "\r\n"
+        "; World curvature strength: 0.00 = completely flat, 0.05 = default, 1.00 = vanilla\r\n"
+        "CurveScale=0.05\r\n"
+        "\r\n"
+        "; Curve Edge Fix (1 = enabled, 0 = off): prevents far cliffs/trees blinking near edges\r\n"
+        "CurveEdgeFix=1\r\n"
+        "\r\n"
+        "; Flat distance multiplier before world curvature begins (2.50 = default)\r\n"
+        "PlaneDistanceScale=2.50\r\n"
+        "\r\n"
+        "[Visuals]\r\n"
+        "; Distant horizon fog opacity (0.00 = off, 0.15 = default, 1.00 = vanilla, up to 2.00)\r\n"
+        "FogOpacityScale=0.15\r\n"
+        "\r\n"
+        "; Distant horizon fog start distance multiplier (0.50 to 6.00)\r\n"
+        "FogDistanceScale=1.00\r\n"
+        "\r\n"
+        "; Terrain rim lighting strength (0.00 = off, 1.00 = vanilla)\r\n"
+        "RimLightScale=0.00\r\n"
+        "\r\n"
+        "; Depth of Field blur strength (0.00 = off, 1.00 = vanilla)\r\n"
+        "DofScale=0.00\r\n"
+        "\r\n"
+        "; Field of View offset in degrees (-10.00 to +30.00, 0.00 = vanilla)\r\n"
+        "FovOffset=0.00\r\n"
+        "\r\n"
+        "; Force highest terrain LOD everywhere (1 = yes, 0 = auto)\r\n"
+        "TerrainFullDetail=1\r\n"
+        "\r\n"
+        "; Load everything at infinite distance (1 = yes, 0 = use DrawDistanceScale)\r\n"
+        "InfiniteDrawDistance=0\r\n"
+        "\r\n"
+        "; Unified draw, shadow & monster spawn distance multiplier (1.00 to 10.00)\r\n"
+        "DrawDistanceScale=4.00\r\n"
+        "\r\n"
+        "[Overlay]\r\n"
+        "; Enable overhead Field Monster Info Overlay (1 = enabled, 0 = disabled)\r\n"
+        "Enabled=1\r\n"
+        "\r\n"
+        "; Trigger mode for LB / Left Alt: 0 = Hold, 1 = Toggle, 2 = Always visible\r\n"
+        "TriggerMode=0\r\n"
+        "\r\n"
+        "; Show Common & Rare drops once recruited in Monsterpedia (1 = yes, 0 = no)\r\n"
+        "ShowLoot=1\r\n"
+        "\r\n"
+        "; Compact single-line pill style (1 = compact, 0 = full card)\r\n"
+        "CompactMode=0\r\n"
+        "\r\n"
+        "; Maximum display distance in meters (10.0 to 100.0)\r\n"
+        "MaxDistance=40.00\r\n"
+        "\r\n"
+        "; Overlay UI scale multiplier (0.75 to 1.50)\r\n"
+        "Scale=1.00\r\n"
+        "\r\n"
+        "[Debug]\r\n"
+        "LogAllMPCs=0\r\n";
+    fwrite(kDefaultIni, 1, sizeof(kDefaultIni) - 1, f);
+    fclose(f);
+    LogMsg("Created default DQM4FlatWorld.ini");
+}
+
 static void LoadConfig() {
+    WriteDefaultIniIfMissing();
     ModConfig c = ReadConfigFromIni();
     {
         std::lock_guard<std::mutex> lock(g_StateMutex);
@@ -3951,7 +4035,7 @@ static DWORD WINAPI ModWorkerThread(LPVOID) {
     // Open log file with read-sharing so it can be inspected while the game runs
     g_LogFile = _wfsopen(g_LogPath, L"w", _SH_DENYWR);
     LogMsg("============================================================");
-    LogMsg("DQM4 Flat World & Monster Overlay v4.2.1 starting...");
+    LogMsg("DQM4 Flat World & Monster Overlay v4.2.2 starting...");
 
     LoadConfig();
     if (!g_Cfg.Enabled) {

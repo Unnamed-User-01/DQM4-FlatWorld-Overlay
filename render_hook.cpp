@@ -57,6 +57,7 @@ constexpr WORD kBtnX         = 0x4000;
 constexpr WORD kBtnY         = 0x8000;
 
 using FnPresent             = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT Flags);
+using FnPresent1            = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain1* pSwapChain, UINT SyncInterval, UINT PresentFlags, const DXGI_PRESENT_PARAMETERS* pPresentParameters);
 using FnResizeBuffers       = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain* pSwapChain, UINT BufferCount, UINT Width, UINT Height, DXGI_FORMAT NewFormat, UINT SwapChainFlags);
 using FnExecuteCommandLists = void(STDMETHODCALLTYPE*)(ID3D12CommandQueue* pQueue, UINT NumCommandLists, ID3D12CommandList* const* ppCommandLists);
 
@@ -75,11 +76,13 @@ static HANDLE g_InitThread = nullptr;
 
 // Original hooked pointers
 static FnPresent             g_OrigPresent = nullptr;
+static FnPresent1            g_OrigPresent1 = nullptr;
 static FnResizeBuffers       g_OrigResizeBuffers = nullptr;
 static FnExecuteCommandLists g_OrigExecuteCommandLists = nullptr;
 static void*                 g_HookedExecListsTarget = nullptr;
 static FnXInputGetState      g_OrigXInputGetState = nullptr;
 static void*                 g_HookedXInputTarget = nullptr;
+static thread_local bool     g_InPresentHook = false;
 
 // Active renderer state (render thread owns ImGui & GPU resources)
 static std::mutex       g_RenderMutex;
@@ -107,6 +110,7 @@ static constexpr UINT kSrvHeapSize = 64;
 
 static std::atomic<ID3D12Device*>       g_CapturedD3D12Device{ nullptr };
 static std::atomic<ID3D12CommandQueue*> g_CapturedD3D12Queue{ nullptr };
+static std::atomic<bool>                g_QueueCaptureDone{ false };
 static ID3D12Device*               g_D3D12Device = nullptr;
 static ID3D12CommandQueue*         g_D3D12Queue = nullptr;
 static ID3D12DescriptorHeap*       g_D3D12RtvHeap = nullptr;
@@ -591,13 +595,9 @@ static bool CreateD3D12BackBuffers(IDXGISwapChain* pSwapChain) {
 }
 
 static void DetachExecuteCommandListsHook() {
-    if (g_HookedExecListsTarget) {
-        MH_DisableHook(g_HookedExecListsTarget);
-        MH_RemoveHook(g_HookedExecListsTarget);
-        g_HookedExecListsTarget = nullptr;
-        g_OrigExecuteCommandLists = nullptr;
-        RLOG("Detached ExecuteCommandLists hook after queue capture (0 ns GPU submit overhead)");
-    }
+    // Non-destructive fast-path: keep the MinHook trampoline intact so we never clobber
+    // another mod/overlay (e.g. HPBar, ReShade, SpecialK) that chained onto ExecuteCommandLists after us.
+    g_QueueCaptureDone.store(true, std::memory_order_relaxed);
 }
 
 static bool InitD3D12Renderer(IDXGISwapChain* pSwapChain, ID3D12Device* dev, ID3D12CommandQueue* queue) {
@@ -721,21 +721,64 @@ static bool InitD3D11Renderer(IDXGISwapChain* pSwapChain, ID3D11Device* dev) {
 // =============================================================================
 // Hooked DXGI / D3D12 Entry Points
 // =============================================================================
+static bool IsUnrealGameWindow(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return false;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid != GetCurrentProcessId()) return false;
+    wchar_t cls[64] = { 0 };
+    if (GetClassNameW(hwnd, cls, 64) > 0) {
+        return wcscmp(cls, L"UnrealWindow") == 0;
+    }
+    return false;
+}
+
+static HWND FindUnrealGameWindow() {
+    struct FindCtx { DWORD pid; HWND found; };
+    FindCtx ctx{ GetCurrentProcessId(), nullptr };
+    EnumWindows([](HWND hwnd, LPARAM lp) -> BOOL {
+        auto* c = reinterpret_cast<FindCtx*>(lp);
+        DWORD pid = 0;
+        GetWindowThreadProcessId(hwnd, &pid);
+        if (pid == c->pid) {
+            wchar_t cls[64] = { 0 };
+            if (GetClassNameW(hwnd, cls, 64) > 0 && wcscmp(cls, L"UnrealWindow") == 0) {
+                c->found = hwnd;
+                return FALSE;
+            }
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&ctx));
+    return ctx.found;
+}
+
 static void STDMETHODCALLTYPE HookExecuteCommandLists(
     ID3D12CommandQueue* pQueue,
     UINT NumCommandLists,
     ID3D12CommandList* const* ppCommandLists)
 {
-    if (!g_ShuttingDown.load(std::memory_order_relaxed)) {
+    if (!g_QueueCaptureDone.load(std::memory_order_relaxed) && !g_ShuttingDown.load(std::memory_order_relaxed)) {
         ID3D12Device* wantedDev = g_CapturedD3D12Device.load(std::memory_order_relaxed);
         if (wantedDev && !g_CapturedD3D12Queue.load(std::memory_order_relaxed) && pQueue) {
             if (pQueue->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT) {
                 ID3D12Device* qDev = nullptr;
                 if (SUCCEEDED(pQueue->GetDevice(IID_PPV_ARGS(&qDev))) && qDev) {
-                    if (qDev == wantedDev) {
+                    bool sameDev = (qDev == wantedDev);
+                    if (!sameDev) {
+                        IUnknown* unkA = nullptr;
+                        IUnknown* unkB = nullptr;
+                        if (SUCCEEDED(qDev->QueryInterface(IID_PPV_ARGS(&unkA))) &&
+                            SUCCEEDED(wantedDev->QueryInterface(IID_PPV_ARGS(&unkB)))) {
+                            sameDev = (unkA == unkB);
+                        }
+                        if (unkA) unkA->Release();
+                        if (unkB) unkB->Release();
+                    }
+                    if (sameDev) {
                         ID3D12CommandQueue* expected = nullptr;
                         if (g_CapturedD3D12Queue.compare_exchange_strong(expected, pQueue)) {
                             pQueue->AddRef();
+                            g_QueueCaptureDone.store(true, std::memory_order_relaxed);
                         }
                     }
                     qDev->Release();
@@ -768,11 +811,7 @@ static HRESULT STDMETHODCALLTYPE HookResizeBuffers(
     return g_OrigResizeBuffers(pSwapChain, BufferCount, Width, Height, NewFormat, SwapChainFlags);
 }
 
-static HRESULT STDMETHODCALLTYPE HookPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT Flags) {
-    if (g_ShuttingDown.load(std::memory_order_relaxed) || !pSwapChain || (Flags & DXGI_PRESENT_TEST)) {
-        return g_OrigPresent(pSwapChain, SyncInterval, Flags);
-    }
-
+static void OnSwapChainPresent(IDXGISwapChain* pSwapChain) {
     std::lock_guard<std::mutex> lk(g_RenderMutex);
 
     // Lazily hook XInput once UE5 delay-loads xinput1_4.dll
@@ -780,11 +819,29 @@ static HRESULT STDMETHODCALLTYPE HookPresent(IDXGISwapChain* pSwapChain, UINT Sy
         TryInstallXInputHook();
     }
 
-    // One-time initialization on the main game swapchain
+    // One-time initialization strictly on the main Unreal Engine game window (never UE4SS console / helper windows!)
     if (!g_ImGuiReady) {
         DXGI_SWAP_CHAIN_DESC sd{};
         if (SUCCEEDED(pSwapChain->GetDesc(&sd)) && sd.OutputWindow &&
             sd.BufferDesc.Width >= 640 && sd.BufferDesc.Height >= 360) {
+            if (!IsUnrealGameWindow(sd.OutputWindow)) {
+                static HWND s_SkippedHwnds[4] = {};
+                bool seen = false;
+                for (HWND h : s_SkippedHwnds) { if (h == sd.OutputWindow) { seen = true; break; } }
+                if (!seen) {
+                    for (HWND& h : s_SkippedHwnds) {
+                        if (!h) {
+                            h = sd.OutputWindow;
+                            char clsA[64] = { 0 };
+                            GetClassNameA(sd.OutputWindow, clsA, sizeof(clsA));
+                            RLOG("Skipping non-game swapchain window 0x%p (class='%s', %ux%u)",
+                                sd.OutputWindow, clsA, sd.BufferDesc.Width, sd.BufferDesc.Height);
+                            break;
+                        }
+                    }
+                }
+                return;
+            }
             ID3D12Device* dev12 = nullptr;
             if (SUCCEEDED(pSwapChain->GetDevice(IID_PPV_ARGS(&dev12))) && dev12) {
                 if (!g_CapturedD3D12Device.load(std::memory_order_relaxed)) {
@@ -803,11 +860,11 @@ static HRESULT STDMETHODCALLTYPE HookPresent(IDXGISwapChain* pSwapChain, UINT Sy
                 }
             }
         }
-        return g_OrigPresent(pSwapChain, SyncInterval, Flags);
+        return;
     }
 
     if (pSwapChain != g_ActiveSwapChain) {
-        return g_OrigPresent(pSwapChain, SyncInterval, Flags);
+        return;
     }
 
     // Handle post-ResizeBuffers RTV recreation
@@ -815,7 +872,7 @@ static HRESULT STDMETHODCALLTYPE HookPresent(IDXGISwapChain* pSwapChain, UINT Sy
         if (g_Api == RenderApi::D3D12) {
             const DXGI_FORMAT prevFmt = g_D3D12RtvFormat;
             if (!CreateD3D12BackBuffers(pSwapChain)) {
-                return g_OrigPresent(pSwapChain, SyncInterval, Flags);
+                return;
             }
             if (g_D3D12RtvFormat != prevFmt) {
                 ImGui_ImplDX12_Shutdown();
@@ -832,7 +889,7 @@ static HRESULT STDMETHODCALLTYPE HookPresent(IDXGISwapChain* pSwapChain, UINT Sy
             }
         } else if (g_Api == RenderApi::D3D11) {
             if (!CreateD3D11Rtv(pSwapChain)) {
-                return g_OrigPresent(pSwapChain, SyncInterval, Flags);
+                return;
             }
         }
     }
@@ -886,7 +943,7 @@ static HRESULT STDMETHODCALLTYPE HookPresent(IDXGISwapChain* pSwapChain, UINT Sy
 
     // Zero-cost fast path: when both menu and monster overlay are hidden, do ZERO GPU work!
     if (!menuOpen && !ovlActive) {
-        return g_OrigPresent(pSwapChain, SyncInterval, Flags);
+        return;
     }
 
     // Exact frame delta for silky monster card tracking
@@ -983,14 +1040,39 @@ static HRESULT STDMETHODCALLTYPE HookPresent(IDXGISwapChain* pSwapChain, UINT Sy
         if (prevRtv) prevRtv->Release();
         if (prevDsv) prevDsv->Release();
     }
+}
 
+static HRESULT STDMETHODCALLTYPE HookPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT Flags) {
+    if (!g_InPresentHook && !g_ShuttingDown.load(std::memory_order_relaxed) && pSwapChain && !(Flags & DXGI_PRESENT_TEST)) {
+        g_InPresentHook = true;
+        OnSwapChainPresent(pSwapChain);
+        HRESULT hr = g_OrigPresent(pSwapChain, SyncInterval, Flags);
+        g_InPresentHook = false;
+        return hr;
+    }
     return g_OrigPresent(pSwapChain, SyncInterval, Flags);
+}
+
+static HRESULT STDMETHODCALLTYPE HookPresent1(
+    IDXGISwapChain1* pSwapChain,
+    UINT SyncInterval,
+    UINT PresentFlags,
+    const DXGI_PRESENT_PARAMETERS* pPresentParameters)
+{
+    if (!g_InPresentHook && !g_ShuttingDown.load(std::memory_order_relaxed) && pSwapChain && !(PresentFlags & DXGI_PRESENT_TEST)) {
+        g_InPresentHook = true;
+        OnSwapChainPresent(pSwapChain);
+        HRESULT hr = g_OrigPresent1(pSwapChain, SyncInterval, PresentFlags, pPresentParameters);
+        g_InPresentHook = false;
+        return hr;
+    }
+    return g_OrigPresent1(pSwapChain, SyncInterval, PresentFlags, pPresentParameters);
 }
 
 // =============================================================================
 // Dummy SwapChain VTable Discovery (works on Windows 10/11 AND SteamOS/Proton!)
 // =============================================================================
-static bool ProbeD3D12VTables(HWND dummyHwnd, void** outPresent, void** outResize, void** outExecLists) {
+static bool ProbeD3D12VTables(HWND dummyHwnd, void** outPresent, void** outPresent1, void** outResize, void** outExecLists) {
     HMODULE hDxgi  = LoadLibraryW(L"dxgi.dll");
     HMODULE hD3d12 = LoadLibraryW(L"d3d12.dll");
     if (!hDxgi || !hD3d12) return false;
@@ -1025,6 +1107,7 @@ static bool ProbeD3D12VTables(HWND dummyHwnd, void** outPresent, void** outResiz
                 void** qVt  = *reinterpret_cast<void***>(queue);
                 *outPresent   = scVt[8];
                 *outResize    = scVt[13];
+                *outPresent1  = scVt[22];
                 *outExecLists = qVt[10];
                 ok = true;
             }
@@ -1038,7 +1121,7 @@ static bool ProbeD3D12VTables(HWND dummyHwnd, void** outPresent, void** outResiz
     return ok;
 }
 
-static bool ProbeD3D11VTables(HWND dummyHwnd, void** outPresent, void** outResize) {
+static bool ProbeD3D11VTables(HWND dummyHwnd, void** outPresent, void** outPresent1, void** outResize) {
     HMODULE hD3d11 = LoadLibraryW(L"d3d11.dll");
     if (!hD3d11) return false;
 
@@ -1069,6 +1152,12 @@ static bool ProbeD3D11VTables(HWND dummyHwnd, void** outPresent, void** outResiz
         void** scVt = *reinterpret_cast<void***>(sc);
         *outPresent = scVt[8];
         *outResize  = scVt[13];
+        IDXGISwapChain1* sc1 = nullptr;
+        if (SUCCEEDED(sc->QueryInterface(IID_PPV_ARGS(&sc1))) && sc1) {
+            void** sc1Vt = *reinterpret_cast<void***>(sc1);
+            *outPresent1 = sc1Vt[22];
+            sc1->Release();
+        }
         ok = true;
     }
 
@@ -1079,10 +1168,15 @@ static bool ProbeD3D11VTables(HWND dummyHwnd, void** outPresent, void** outResiz
 }
 
 static DWORD WINAPI RenderHookInitThread(LPVOID) {
-    // Wait briefly until UE5 loads dxgi.dll and selects either d3d12.dll or d3d11.dll
-    for (int i = 0; i < 120 && !g_ShuttingDown.load(std::memory_order_relaxed); ++i) {
-        if (GetModuleHandleW(L"dxgi.dll") &&
-            (GetModuleHandleW(L"d3d12.dll") || GetModuleHandleW(L"d3d11.dll"))) {
+    // Wait until Unreal Engine creates its main UnrealWindow AND loads dxgi + d3d12/d3d11.
+    // Waiting for UnrealWindow avoids racing UE4SS's early D3D11 GUI console (which loads d3d11.dll before UE5 loads d3d12.dll)
+    // and avoids early shader/Oodle init contention.
+    HWND unrealHwnd = nullptr;
+    for (int i = 0; i < 150 && !g_ShuttingDown.load(std::memory_order_relaxed); ++i) {
+        if (!unrealHwnd) unrealHwnd = FindUnrealGameWindow();
+        const bool hasDx = (GetModuleHandleW(L"dxgi.dll") != nullptr) &&
+                           (GetModuleHandleW(L"d3d12.dll") != nullptr || GetModuleHandleW(L"d3d11.dll") != nullptr);
+        if (unrealHwnd && hasDx) {
             break;
         }
         Sleep(100);
@@ -1104,17 +1198,20 @@ static DWORD WINAPI RenderHookInitThread(LPVOID) {
     }
 
     void* addrPresent   = nullptr;
+    void* addrPresent1  = nullptr;
     void* addrResize    = nullptr;
     void* addrExecLists = nullptr;
 
-    const bool preferD3D11 = (GetModuleHandleW(L"d3d11.dll") != nullptr) && (GetModuleHandleW(L"d3d12.dll") == nullptr);
+    const bool hasD3D12 = (GetModuleHandleW(L"d3d12.dll") != nullptr);
+    const bool hasD3D11 = (GetModuleHandleW(L"d3d11.dll") != nullptr);
+    const bool preferD3D11 = hasD3D11 && !hasD3D12;
     if (preferD3D11) {
-        if (!ProbeD3D11VTables(dummyHwnd, &addrPresent, &addrResize)) {
-            ProbeD3D12VTables(dummyHwnd, &addrPresent, &addrResize, &addrExecLists);
+        if (!ProbeD3D11VTables(dummyHwnd, &addrPresent, &addrPresent1, &addrResize)) {
+            ProbeD3D12VTables(dummyHwnd, &addrPresent, &addrPresent1, &addrResize, &addrExecLists);
         }
     } else {
-        if (!ProbeD3D12VTables(dummyHwnd, &addrPresent, &addrResize, &addrExecLists)) {
-            ProbeD3D11VTables(dummyHwnd, &addrPresent, &addrResize);
+        if (!ProbeD3D12VTables(dummyHwnd, &addrPresent, &addrPresent1, &addrResize, &addrExecLists)) {
+            ProbeD3D11VTables(dummyHwnd, &addrPresent, &addrPresent1, &addrResize);
         }
     }
 
@@ -1152,12 +1249,18 @@ static DWORD WINAPI RenderHookInitThread(LPVOID) {
     } else {
         ok = false;
     }
+    if (addrPresent1 && addrPresent1 != addrPresent) {
+        if (MH_CreateHook(addrPresent1, reinterpret_cast<void*>(&HookPresent1),
+                reinterpret_cast<void**>(&g_OrigPresent1)) == MH_OK) {
+            MH_EnableHook(addrPresent1);
+        }
+    }
 
     TryInstallXInputHook();
 
     g_HooksInstalled.store(ok, std::memory_order_relaxed);
-    RLOG("DXGI Render Hooks installed (%s): Present=%p ResizeBuffers=%p ExecLists=%p",
-        ok ? "OK" : "PARTIAL", addrPresent, addrResize, addrExecLists);
+    RLOG("DXGI Render Hooks installed (%s): UnrealHwnd=0x%p Present=%p Present1=%p ResizeBuffers=%p ExecLists=%p",
+        ok ? "OK" : "PARTIAL", unrealHwnd, addrPresent, addrPresent1, addrResize, addrExecLists);
     return 0;
 }
 

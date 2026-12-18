@@ -74,7 +74,7 @@ Small overlay
    <Steam>\steamapps\common\DRAGON QUEST MONSTERS ４\DragonQuestMonsters4\Binaries\Win64\
    ```
 3. Copy `winhttp.dll` into that folder.
-   - `DQM4FlatWorld.ini` is optional: the mod runs out of the box with its built-in defaults and creates `DQM4FlatWorld.ini` automatically when you click **Save** in the settings menu.
+   - `DQM4FlatWorld.ini` is created automatically on first launch with commented defaults (and updated whenever you click **Save** in the settings menu).
 4. **Steam Deck / Linux (Proton) only**: in Steam → *Properties* → *Launch Options*, add:
    ```text
    WINEDLLOVERRIDES="winhttp=n,b" %command%

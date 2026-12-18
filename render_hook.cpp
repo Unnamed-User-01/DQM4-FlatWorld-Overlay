@@ -11,6 +11,9 @@
 #include <vector>
 #include <cmath>
 #include <cstring>
+#include <cstdio>
+#include <cstdlib>
+#include <cwctype>
 
 #include "third_party/minhook/MinHook.h"
 #include "third_party/imgui/imgui.h"
@@ -133,6 +136,12 @@ static thread_local bool g_InOurXInputPoll = false;
 static bool             g_PrevMenuCombo = false;
 static bool             g_PrevPadLB = false;
 static bool             g_PrevPadRB = false;
+
+// Configurable keyboard menu hotkey state (WndProc + GetAsyncKeyState fallback)
+static std::atomic<int>  g_MenuHotkeyVk{ VK_F9 };
+static std::atomic<bool> g_MenuKeyPressedFromWndProc{ false };
+static bool              g_PrevMenuKeyDown = false;
+static ULONGLONG         g_LastMenuKeyToggleTick = 0;
 
 // Frame timing
 static LARGE_INTEGER g_QpcFreq{};
@@ -455,10 +464,16 @@ static void FeedGamepadToImGui(const ModXInputGamepad& pad) {
 // Subclassed Game WndProc (F9 toggle, Escape close, & Mouse/Key Isolation)
 // =============================================================================
 static LRESULT CALLBACK HookGameWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
-    if (msg == WM_KEYDOWN && wp == VK_F9 && ((lp & (1LL << 30)) == 0)) {
-        g_GamepadMode.store(false, std::memory_order_relaxed);
-        ToggleSettingsMenu();
-        return 0;
+    const int menuVk = g_MenuHotkeyVk.load(std::memory_order_relaxed);
+    if (menuVk > 0) {
+        if ((msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) &&
+            static_cast<int>(wp) == menuVk && ((lp & (1LL << 30)) == 0)) {
+            g_MenuKeyPressedFromWndProc.store(true, std::memory_order_release);
+            return 0;
+        }
+        if ((msg == WM_KEYUP || msg == WM_SYSKEYUP) && static_cast<int>(wp) == menuVk) {
+            return 0;
+        }
     }
 
     if (IsSettingsMenuOpen()) {
@@ -827,6 +842,22 @@ static HRESULT STDMETHODCALLTYPE HookPresent(IDXGISwapChain* pSwapChain, UINT Sy
     const bool hasPad = ReadCurrentGamepadState(pad);
     const WORD btns = hasPad ? pad.wButtons : 0;
 
+    // Keyboard menu toggle: combines WndProc capture + zero-cost GetAsyncKeyState foreground fallback
+    // (works reliably even if UE4SS or another overlay hooks/consumes WndProc first; 150ms debounce prevents double-toggle)
+    const int menuVk = g_MenuHotkeyVk.load(std::memory_order_relaxed);
+    const bool wndPressed = g_MenuKeyPressedFromWndProc.exchange(false, std::memory_order_acq_rel);
+    const bool fgGame = (!g_GameHwnd || GetForegroundWindow() == g_GameHwnd);
+    const bool keyDownNow = (menuVk > 0 && fgGame) && ((GetAsyncKeyState(menuVk) & 0x8000) != 0);
+    if (wndPressed || (keyDownNow && !g_PrevMenuKeyDown)) {
+        const ULONGLONG nowTick = GetTickCount64();
+        if (nowTick - g_LastMenuKeyToggleTick >= 150) {
+            g_LastMenuKeyToggleTick = nowTick;
+            g_GamepadMode.store(false, std::memory_order_relaxed);
+            ToggleSettingsMenu();
+        }
+    }
+    g_PrevMenuKeyDown = keyDownNow;
+
     // L3 + RB toggles settings menu (ergonomic Steam Deck / controller shortcut without colliding with R3/Select/LB)
     const bool menuComboNow = ((btns & (kBtnL3 | kBtnRB)) == (kBtnL3 | kBtnRB));
     if (menuComboNow && !g_PrevMenuCombo) {
@@ -1186,3 +1217,123 @@ void ShutdownRenderHook() {
 ImFont* GetModFontRegular() { return g_FontRegular; }
 ImFont* GetModFontBold()    { return g_FontBold ? g_FontBold : g_FontRegular; }
 bool    IsMenuGamepadMode() { return g_GamepadMode.load(std::memory_order_relaxed); }
+
+void SetMenuHotkey(int vk) {
+    if (vk < 0 || vk > 254) vk = VK_F9;
+    g_MenuHotkeyVk.store(vk, std::memory_order_relaxed);
+}
+
+int GetMenuHotkey() {
+    return g_MenuHotkeyVk.load(std::memory_order_relaxed);
+}
+
+int ParseMenuKeyString(const wchar_t* text, int fallbackVk) {
+    if (!text) return fallbackVk;
+    std::wstring s;
+    for (const wchar_t* p = text; *p; ++p) {
+        if (!iswspace(*p)) s.push_back(static_cast<wchar_t>(towupper(*p)));
+    }
+    if (s.empty()) return fallbackVk;
+
+    if (s == L"NONE" || s == L"OFF" || s == L"DISABLED" || s == L"0") return 0;
+
+    // Function keys F1..F24
+    if (s.size() >= 2 && s[0] == L'F' && iswdigit(s[1])) {
+        wchar_t* endp = nullptr;
+        long n = wcstol(s.c_str() + 1, &endp, 10);
+        if (endp && *endp == L'\0' && n >= 1 && n <= 24) {
+            return VK_F1 + static_cast<int>(n - 1);
+        }
+    }
+
+    // Numpad Num0..Num9 / Numpad0..Numpad9
+    if ((s.rfind(L"NUM", 0) == 0 && s.size() == 4 && iswdigit(s[3])) ||
+        (s.rfind(L"NUMPAD", 0) == 0 && s.size() == 7 && iswdigit(s[6]))) {
+        wchar_t d = s.back();
+        return VK_NUMPAD0 + (d - L'0');
+    }
+
+    struct KeyAlias { const wchar_t* name; int vk; };
+    static constexpr KeyAlias kAliases[] = {
+        { L"INSERT",      VK_INSERT   }, { L"INS",        VK_INSERT   },
+        { L"DELETE",      VK_DELETE   }, { L"DEL",        VK_DELETE   },
+        { L"HOME",        VK_HOME     },
+        { L"END",         VK_END      },
+        { L"PAGEUP",      VK_PRIOR    }, { L"PGUP",       VK_PRIOR    },
+        { L"PAGEDOWN",    VK_NEXT     }, { L"PGDN",       VK_NEXT     },
+        { L"PAUSE",       VK_PAUSE    }, { L"BREAK",      VK_PAUSE    },
+        { L"SCROLLLOCK",  VK_SCROLL   }, { L"SCROLL",     VK_SCROLL   },
+        { L"PRINTSCREEN", VK_SNAPSHOT }, { L"PRTSC",      VK_SNAPSHOT },
+        { L"TAB",         VK_TAB      },
+        { L"BACKSPACE",   VK_BACK     },
+        { L"TILDE",       VK_OEM_3    }, { L"GRAVE",      VK_OEM_3    }, { L"`", VK_OEM_3 }, { L"~", VK_OEM_3 },
+        { L"MINUS",       VK_OEM_MINUS}, { L"-",          VK_OEM_MINUS},
+        { L"PLUS",        VK_OEM_PLUS }, { L"EQUALS",     VK_OEM_PLUS }, { L"=", VK_OEM_PLUS },
+        { L"[",           VK_OEM_4    }, { L"]",          VK_OEM_6    }, { L"\\", VK_OEM_5 },
+        { L"NUM*",        VK_MULTIPLY }, { L"NUMMULTIPLY",VK_MULTIPLY },
+        { L"NUM+",        VK_ADD      }, { L"NUMADD",     VK_ADD      },
+        { L"NUM-",        VK_SUBTRACT }, { L"NUMSUBTRACT",VK_SUBTRACT },
+        { L"NUM/",        VK_DIVIDE   }, { L"NUMDIVIDE",  VK_DIVIDE   },
+        { L"NUM.",        VK_DECIMAL  }, { L"NUMDECIMAL", VK_DECIMAL  },
+    };
+    for (const auto& a : kAliases) {
+        if (s == a.name) return a.vk;
+    }
+
+    // Single ASCII letter A-Z or digit 0-9
+    if (s.size() == 1) {
+        wchar_t ch = s[0];
+        if ((ch >= L'A' && ch <= L'Z') || (ch >= L'0' && ch <= L'9')) {
+            return static_cast<int>(ch);
+        }
+    }
+
+    // Hex (0x..) or decimal virtual-key code
+    wchar_t* endp = nullptr;
+    int base = (s.size() > 2 && s[0] == L'0' && s[1] == L'X') ? 16 : 10;
+    long v = wcstol(s.c_str(), &endp, base);
+    if (endp && *endp == L'\0' && v >= 1 && v <= 254) {
+        return static_cast<int>(v);
+    }
+
+    return fallbackVk;
+}
+
+std::string FormatMenuKeyName(int vk) {
+    if (vk <= 0) return "None";
+    if (vk >= VK_F1 && vk <= VK_F24) {
+        return "F" + std::to_string(vk - VK_F1 + 1);
+    }
+    if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9) {
+        return "Num" + std::to_string(vk - VK_NUMPAD0);
+    }
+    if ((vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9')) {
+        return std::string(1, static_cast<char>(vk));
+    }
+    switch (vk) {
+    case VK_INSERT:    return "Insert";
+    case VK_DELETE:    return "Delete";
+    case VK_HOME:      return "Home";
+    case VK_END:       return "End";
+    case VK_PRIOR:     return "PageUp";
+    case VK_NEXT:      return "PageDown";
+    case VK_PAUSE:     return "Pause";
+    case VK_SCROLL:    return "ScrollLock";
+    case VK_SNAPSHOT:  return "PrintScreen";
+    case VK_TAB:       return "Tab";
+    case VK_BACK:      return "Backspace";
+    case VK_OEM_3:     return "Tilde";
+    case VK_OEM_MINUS: return "Minus";
+    case VK_OEM_PLUS:  return "Plus";
+    case VK_MULTIPLY:  return "Num*";
+    case VK_ADD:       return "Num+";
+    case VK_SUBTRACT:  return "Num-";
+    case VK_DIVIDE:    return "Num/";
+    case VK_DECIMAL:   return "Num.";
+    default: {
+        char buf[16];
+        snprintf(buf, sizeof(buf), "0x%02X", vk & 0xFF);
+        return std::string(buf);
+    }
+    }
+}

@@ -263,6 +263,9 @@ static int ReadIniInt(const wchar_t* section, const wchar_t* key, int defVal) {
 static ModConfig ReadConfigFromIni() {
     ModConfig c;
     c.Enabled = ReadIniInt(L"Settings", L"Enabled", 1) != 0;
+    wchar_t menuKeyBuf[64] = { 0 };
+    GetPrivateProfileStringW(L"Settings", L"MenuKey", L"F9", menuKeyBuf, 64, g_IniPath);
+    c.MenuKey = ParseMenuKeyString(menuKeyBuf, VK_F9);
     c.CurveScale = ReadIniFloat(L"Settings", L"CurveScale", 0.05f);
     if (c.CurveScale < 0.0f) c.CurveScale = 0.0f;
     if (c.CurveScale > 2.0f) c.CurveScale = 2.0f;
@@ -331,9 +334,11 @@ static void LoadConfig() {
         SyncFastVisualFlagsLocked();
     }
     UpdateOverlayConfig(c);
+    SetMenuHotkey(c.MenuKey);
 
-    LogMsg("Config loaded: Enabled=%d CurveScale=%.2f EdgeFix=%d PlaneDist=%.2f FogOpacity=%.2f FogDist=%.2f Rim=%.2f Dof=%.2f Fov=%+.0f FullTerrain=%d Infinite=%d DrawDist=%.2f | Overlay=%d Mode=%d Loot=%d Compact=%d Dist=%.0fm Scale=%.2f",
-        c.Enabled ? 1 : 0, c.CurveScale, c.CurveEdgeFix ? 1 : 0, c.PlaneDistanceScale,
+    std::string menuKeyName = FormatMenuKeyName(c.MenuKey);
+    LogMsg("Config loaded: Enabled=%d MenuKey=%s CurveScale=%.2f EdgeFix=%d PlaneDist=%.2f FogOpacity=%.2f FogDist=%.2f Rim=%.2f Dof=%.2f Fov=%+.0f FullTerrain=%d Infinite=%d DrawDist=%.2f | Overlay=%d Mode=%d Loot=%d Compact=%d Dist=%.0fm Scale=%.2f",
+        c.Enabled ? 1 : 0, menuKeyName.c_str(), c.CurveScale, c.CurveEdgeFix ? 1 : 0, c.PlaneDistanceScale,
         c.FogOpacityScale, c.FogDistanceScale, c.RimLightScale, c.DofScale, c.FovOffset,
         c.TerrainFullDetail ? 1 : 0, c.InfiniteDrawDistance ? 1 : 0, c.DrawDistanceScale,
         c.OverlayEnabled ? 1 : 0, c.OverlayTriggerMode, c.OverlayShowLoot ? 1 : 0,
@@ -354,6 +359,12 @@ static bool SaveConfigToIni(const ModConfig& c) {
 
     bool ok = true;
     ok &= writeInt  (L"Settings", L"Enabled",              c.Enabled ? 1 : 0);
+    {
+        std::string keyNameA = FormatMenuKeyName(c.MenuKey);
+        wchar_t keyNameW[64] = { 0 };
+        MultiByteToWideChar(CP_UTF8, 0, keyNameA.c_str(), -1, keyNameW, 64);
+        ok &= (WritePrivateProfileStringW(L"Settings", L"MenuKey", keyNameW, g_IniPath) != FALSE);
+    }
     ok &= writeFloat(L"Settings", L"CurveScale",           c.CurveScale);
     ok &= writeInt  (L"Settings", L"CurveEdgeFix",         c.CurveEdgeFix ? 1 : 0);
     ok &= writeFloat(L"Settings", L"PlaneDistanceScale",   c.PlaneDistanceScale);
@@ -3914,6 +3925,7 @@ static void GuiApplyConfig(const ModConfig& cfg, bool modActive, bool applyAll) 
         SyncFastVisualFlagsLocked();
     }
     UpdateOverlayConfig(cfg);
+    SetMenuHotkey(cfg.MenuKey);
 
     if (applyAll && needDistOrLand) {
         g_PendingReapplyAll.store(true);
@@ -3939,11 +3951,12 @@ static DWORD WINAPI ModWorkerThread(LPVOID) {
     // Open log file with read-sharing so it can be inspected while the game runs
     g_LogFile = _wfsopen(g_LogPath, L"w", _SH_DENYWR);
     LogMsg("============================================================");
-    LogMsg("DQM4 Flat World & Monster Overlay v4.2.0 starting...");
+    LogMsg("DQM4 Flat World & Monster Overlay v4.2.1 starting...");
 
     LoadConfig();
     if (!g_Cfg.Enabled) {
-        LogMsg("Mod starts disabled (Enabled=0 in DQM4FlatWorld.ini). Press F9 or L3+RB in-game to open settings.");
+        std::string keyName = FormatMenuKeyName(g_Cfg.MenuKey);
+        LogMsg("Mod starts disabled (Enabled=0 in DQM4FlatWorld.ini). Press %s or L3+RB in-game to open settings.", keyName.c_str());
     }
 
     HMODULE exeMod = GetModuleHandleW(nullptr);
@@ -4400,7 +4413,10 @@ static DWORD WINAPI ModWorkerThread(LPVOID) {
     }
 
     LogMsg("Hooks installed successfully! Ready for gameplay.");
-    LogMsg("Hotkeys: F9 / L3+RB = Settings Menu  |  LB / Left Alt = Monster Info Overlay");
+    {
+        std::string keyName = FormatMenuKeyName(GetMenuHotkey());
+        LogMsg("Hotkeys: %s / L3+RB = Settings Menu  |  LB / Left Alt = Monster Info Overlay", keyName.c_str());
+    }
 
     GuiCallbacks guiCb{ GuiGetCurrentConfig, GuiGetSavedConfig, GuiApplyConfig, GuiSaveConfig };
     InitSettingsGui(guiCb);

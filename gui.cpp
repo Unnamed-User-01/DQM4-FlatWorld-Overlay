@@ -178,7 +178,7 @@ void RenderSettingsMenuImGui() {
         ImGuiWindowFlags_NoCollapse |
         ImGuiWindowFlags_NoSavedSettings;
 
-    if (ImGui::Begin("DQM4 Flat World & Monster Overlay v4.2.0###DQM4Settings", &openFlag, wFlags)) {
+    if (ImGui::Begin("DQM4 Flat World & Monster Overlay v4.2.1###DQM4Settings", &openFlag, wFlags)) {
         // Handle gamepad B button cleanly (exits active slider first; closes menu only when idle)
         if (!ImGui::IsAnyItemActive() && ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false)) {
             openFlag = false;
@@ -393,14 +393,18 @@ void RenderSettingsMenuImGui() {
         }
         ImGui::SameLine(0.0f, btnGap);
         if (ImGui::Button("Mod Default", ImVec2(btnW, btnH))) {
+            int keepKey = g_EditCfg.MenuKey;
             g_EditCfg = MakeDefaultModConfig();
+            g_EditCfg.MenuKey = keepKey;
             g_EditActive = true;
             ApplyLiveLocked(true);
             g_StatusText = "Applied Mod Default settings (press Save to keep).";
         }
         ImGui::SameLine(0.0f, btnGap);
         if (ImGui::Button("Vanilla", ImVec2(btnW, btnH))) {
+            int keepKey = g_EditCfg.MenuKey;
             g_EditCfg = MakeVanillaConfig();
+            g_EditCfg.MenuKey = keepKey;
             g_EditActive = false;
             ApplyLiveLocked(true);
             g_StatusText = "Applied Vanilla preset (press Save to keep).";
@@ -435,7 +439,12 @@ void RenderSettingsMenuImGui() {
         // Subtle footer shortcut legend (helpful for Steam Deck & PC)
         ImGui::Spacing();
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.55f, 0.60f, 0.70f, 0.95f));
-        ImGui::TextUnformatted("F9 / L3+RB: Toggle Menu   |   LB / RB: Switch Tabs   |   Esc / B: Close");
+        std::string menuKeyStr = FormatMenuKeyName(g_EditCfg.MenuKey);
+        if (menuKeyStr == "None") {
+            ImGui::TextUnformatted("L3+RB: Toggle Menu   |   LB / RB: Switch Tabs   |   Esc / B: Close");
+        } else {
+            ImGui::Text("%s / L3+RB: Toggle Menu   |   LB / RB: Switch Tabs   |   Esc / B: Close", menuKeyStr.c_str());
+        }
         ImGui::PopStyleColor();
     }
     ImGui::End();

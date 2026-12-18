@@ -26,6 +26,9 @@ struct ModConfig {
     float OverlayMaxDistance = 40.0f;// Meters (10m - 100m)
     float OverlayScale = 1.00f;      // 0.75 - 1.50 UI scale
 
+    // --- Controls ---
+    int   MenuKey = VK_F9;           // Windows virtual-key code for settings menu toggle (0 = disabled)
+
     // --- Debug ---
     bool  LogAllMPCs = false;
 };

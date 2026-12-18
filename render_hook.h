@@ -1,5 +1,6 @@
 #pragma once
 #include <windows.h>
+#include <string>
 
 struct ImFont;
 
@@ -9,6 +10,12 @@ using FnRenderLog = void(*)(const char* fmt, ...);
 // Safe to call from ModWorkerThread; runs dummy swapchain probe asynchronously on a dedicated init thread.
 void StartRenderHook(FnRenderLog logFn);
 void ShutdownRenderHook();
+
+// Configurable keyboard shortcut for the in-game settings menu (default: VK_F9; 0 = disabled)
+void SetMenuHotkey(int vk);
+int  GetMenuHotkey();
+int  ParseMenuKeyString(const wchar_t* text, int fallbackVk = VK_F9);
+std::string FormatMenuKeyName(int vk);
 
 // Dynamic fonts (ImGui 1.93+ dynamic atlas: crisp at any font size across all 9 languages, Windows & SteamOS/Proton)
 ImFont* GetModFontRegular();

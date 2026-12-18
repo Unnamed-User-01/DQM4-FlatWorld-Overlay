@@ -15,7 +15,7 @@ It combines two independently toggleable features inside a single drop-in DLL wi
 ### Unified In-Process Renderer (D3D12 & D3D11)
 - **Single-Window Rendering**: hooks `IDXGISwapChain::Present` directly inside the game's render pipeline — zero separate OS windows, zero compositor latency, and full compatibility with **Exclusive Fullscreen** and **Steam Deck Gaming Mode (Gamescope)**.
 - **Full Gamepad & Mouse Support**:
-  - **`F9`** (keyboard) or **`L3 + RB`** (controller) toggles the live settings menu.
+  - **`F9`** (configurable via `MenuKey=` in `DQM4FlatWorld.ini`) or **`L3 + RB`** (controller) toggles the live settings menu — works reliably even alongside UE4SS or other overlays.
   - Navigate with D-Pad / Left Stick, adjust sliders with **`A`** + Left/Right, switch tabs with **`LB` / `RB`**, and close with **`B`** or **`Esc`**.
   - Cleanly isolates mouse, keyboard, and gamepad inputs while the menu is open so the game never reacts behind the UI.
 - **Zero Idle Cost**: when both the settings menu and monster overlay are hidden, the `Present` hook immediately passes through with zero GPU overhead.
@@ -80,7 +80,7 @@ Small overlay
    WINEDLLOVERRIDES="winhttp=n,b" %command%
    ```
 5. Launch the game in **any display mode** (Exclusive Fullscreen, Borderless Windowed, Windowed, or Steam Deck Gaming Mode).
-6. Press **`F9`** (keyboard) or **`L3 + RB`** (controller) at any time in-game to open/close the live configuration menu (includes **Saved Settings**, **Mod Default**, and **Vanilla** one-click presets).
+6. Press **`F9`** (keyboard — customizable via `MenuKey=` in `DQM4FlatWorld.ini`, e.g. `MenuKey=F8` or `MenuKey=Insert`) or **`L3 + RB`** (controller) at any time in-game to open/close the live configuration menu (includes **Saved Settings**, **Mod Default**, and **Vanilla** one-click presets).
 
 ### Uninstall
 Delete `winhttp.dll` (and optionally `DQM4FlatWorld.ini` / `DQM4FlatWorld.log`) from the `Win64` folder.
@@ -89,7 +89,9 @@ Delete `winhttp.dll` (and optionally `DQM4FlatWorld.ini` / `DQM4FlatWorld.log`) 
 
 ## Building from Source
 
-Requires any x64 MSVC toolchain (`cl.exe`, `ml64.exe`, `link.exe`) + Windows 10/11 SDK (e.g. from an **x64 Native Tools Command Prompt**):
+Requires any x64 MSVC toolchain (`cl.exe`, `ml64.exe`, `link.exe`) + Windows 10/11 SDK (Visual Studio Build Tools with *Desktop development with C++*).
+
+The easiest way is to simply run **`build.bat`** (auto-detects Visual Studio x64 tools and links with `/DEF:winhttp.def` and `winhttp_proxy.asm`), or run these commands manually from an **x64 Native Tools Command Prompt**:
 
 ```cmd
 mkdir build build\minhook build\imgui
@@ -114,6 +116,7 @@ link /nologo /DLL /DEF:winhttp.def /OUT:"build\winhttp.dll" build\main.obj build
 | `third_party/minhook/` | [MinHook](https://github.com/TsudaKageyu/minhook) (BSD 2-Clause License) — x64 API detour library |
 | `winhttp_proxy.asm` | x64 MASM jump thunks forwarding all 92 `winhttp.dll` exports to `System32\winhttp.dll`, plus surgical HW & HZB occlusion bounds hook stubs |
 | `winhttp.def` | DLL export definition table matching Windows `winhttp.dll` |
+| `build.bat` | One-click x64 MSVC build script (`build\winhttp.dll`) |
 | `DQM4FlatWorld.ini` | Reference configuration file with default values and comments |
 
 ---

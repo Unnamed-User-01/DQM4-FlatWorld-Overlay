@@ -56,10 +56,11 @@ constexpr WORD kBtnB         = 0x2000;
 constexpr WORD kBtnX         = 0x4000;
 constexpr WORD kBtnY         = 0x8000;
 
-using FnPresent             = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT Flags);
-using FnPresent1            = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain1* pSwapChain, UINT SyncInterval, UINT PresentFlags, const DXGI_PRESENT_PARAMETERS* pPresentParameters);
-using FnResizeBuffers       = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain* pSwapChain, UINT BufferCount, UINT Width, UINT Height, DXGI_FORMAT NewFormat, UINT SwapChainFlags);
-using FnExecuteCommandLists = void(STDMETHODCALLTYPE*)(ID3D12CommandQueue* pQueue, UINT NumCommandLists, ID3D12CommandList* const* ppCommandLists);
+using FnPresent                = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT Flags);
+using FnPresent1               = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain1* pSwapChain, UINT SyncInterval, UINT PresentFlags, const DXGI_PRESENT_PARAMETERS* pPresentParameters);
+using FnResizeBuffers          = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain* pSwapChain, UINT BufferCount, UINT Width, UINT Height, DXGI_FORMAT NewFormat, UINT SwapChainFlags);
+using FnCreateSwapChainForHwnd = HRESULT(STDMETHODCALLTYPE*)(IDXGIFactory2* pFactory, IUnknown* pDevice, HWND hWnd, const DXGI_SWAP_CHAIN_DESC1* pDesc, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* pFullscreenDesc, IDXGIOutput* pRestrictToOutput, IDXGISwapChain1** ppSwapChain);
+using FnExecuteCommandLists    = void(STDMETHODCALLTYPE*)(ID3D12CommandQueue* pQueue, UINT NumCommandLists, ID3D12CommandList* const* ppCommandLists);
 
 static FnRenderLog g_Log = nullptr;
 #define RLOG(...) do { if (g_Log) g_Log(__VA_ARGS__); } while (0)
@@ -75,17 +76,26 @@ static std::atomic<bool> g_HooksInstalled{ false };
 static HANDLE g_InitThread = nullptr;
 
 // Original hooked pointers
-static FnPresent             g_OrigPresent = nullptr;
-static FnPresent1            g_OrigPresent1 = nullptr;
-static FnResizeBuffers       g_OrigResizeBuffers = nullptr;
-static FnPresent             g_OrigPresentAlt = nullptr;
-static FnPresent1            g_OrigPresent1Alt = nullptr;
-static FnResizeBuffers       g_OrigResizeBuffersAlt = nullptr;
-static FnExecuteCommandLists g_OrigExecuteCommandLists = nullptr;
-static void*                 g_HookedExecListsTarget = nullptr;
-static FnXInputGetState      g_OrigXInputGetState = nullptr;
-static void*                 g_HookedXInputTarget = nullptr;
-static thread_local bool     g_InPresentHook = false;
+static FnPresent                g_OrigPresent = nullptr;
+static FnPresent1               g_OrigPresent1 = nullptr;
+static FnResizeBuffers          g_OrigResizeBuffers = nullptr;
+static FnPresent                g_OrigPresentAlt = nullptr;
+static FnPresent1               g_OrigPresent1Alt = nullptr;
+static FnResizeBuffers          g_OrigResizeBuffersAlt = nullptr;
+static FnPresent                g_OrigPresentWrap = nullptr;
+static FnPresent1               g_OrigPresent1Wrap = nullptr;
+static FnResizeBuffers          g_OrigResizeBuffersWrap = nullptr;
+static FnCreateSwapChainForHwnd g_OrigCreateSwapChainForHwnd = nullptr;
+static FnExecuteCommandLists    g_OrigExecuteCommandLists = nullptr;
+static void*                    g_HookedExecListsTarget = nullptr;
+static FnXInputGetState         g_OrigXInputGetState = nullptr;
+static void*                    g_HookedXInputTarget = nullptr;
+static thread_local bool        g_InPresentHook = false;
+
+// Track hooked DXGI vtable addresses so CreateSwapChainForHwnd can dynamically hook COM proxy wrappers (ReShade/SpecialK/Streamline)
+static std::mutex               g_WrapHookMutex;
+static void*                    g_HookedAddrs[12] = {};
+static int                      g_HookedAddrCount = 0;
 
 // Active renderer state (render thread owns ImGui & GPU resources)
 static std::mutex       g_RenderMutex;
@@ -1078,11 +1088,8 @@ static void OnSwapChainPresent(IDXGISwapChain* pSwapChain) {
 
                 if (SUCCEEDED(g_D3D12CmdList->Close())) {
                     ID3D12CommandList* lists[1] = { g_D3D12CmdList };
-                    if (g_OrigExecuteCommandLists) {
-                        g_OrigExecuteCommandLists(g_D3D12Queue, 1, lists);
-                    } else {
-                        g_D3D12Queue->ExecuteCommandLists(1, lists);
-                    }
+                    // Always dispatch through the queue's own vtable (safe with COM wrapper queues like ReShade/SpecialK/Streamline)
+                    g_D3D12Queue->ExecuteCommandLists(1, lists);
                     fctx.FenceValue = ++g_D3D12FenceValue;
                     g_D3D12Queue->Signal(g_D3D12Fence, fctx.FenceValue);
                 }
@@ -1156,10 +1163,140 @@ static HRESULT STDMETHODCALLTYPE HookPresent1Alt(
     return g_OrigPresent1Alt(pSwapChain, SyncInterval, PresentFlags, pPresentParameters);
 }
 
+static HRESULT STDMETHODCALLTYPE HookPresentWrap(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT Flags) {
+    if (!g_InPresentHook && !g_ShuttingDown.load(std::memory_order_relaxed) && pSwapChain && !(Flags & DXGI_PRESENT_TEST)) {
+        g_InPresentHook = true;
+        OnSwapChainPresent(pSwapChain);
+        HRESULT hr = g_OrigPresentWrap(pSwapChain, SyncInterval, Flags);
+        g_InPresentHook = false;
+        return hr;
+    }
+    return g_OrigPresentWrap(pSwapChain, SyncInterval, Flags);
+}
+
+static HRESULT STDMETHODCALLTYPE HookPresent1Wrap(
+    IDXGISwapChain1* pSwapChain,
+    UINT SyncInterval,
+    UINT PresentFlags,
+    const DXGI_PRESENT_PARAMETERS* pPresentParameters)
+{
+    if (!g_InPresentHook && !g_ShuttingDown.load(std::memory_order_relaxed) && pSwapChain && !(PresentFlags & DXGI_PRESENT_TEST)) {
+        g_InPresentHook = true;
+        OnSwapChainPresent(pSwapChain);
+        HRESULT hr = g_OrigPresent1Wrap(pSwapChain, SyncInterval, PresentFlags, pPresentParameters);
+        g_InPresentHook = false;
+        return hr;
+    }
+    return g_OrigPresent1Wrap(pSwapChain, SyncInterval, PresentFlags, pPresentParameters);
+}
+
+static HRESULT STDMETHODCALLTYPE HookResizeBuffersWrap(
+    IDXGISwapChain* pSwapChain,
+    UINT BufferCount,
+    UINT Width,
+    UINT Height,
+    DXGI_FORMAT NewFormat,
+    UINT SwapChainFlags)
+{
+    OnSwapChainResizeBuffers(pSwapChain);
+    return g_OrigResizeBuffersWrap(pSwapChain, BufferCount, Width, Height, NewFormat, SwapChainFlags);
+}
+
+static bool IsAddrAlreadyHookedLocked(void* addr) {
+    if (!addr) return true;
+    for (int i = 0; i < g_HookedAddrCount; ++i) {
+        if (g_HookedAddrs[i] == addr) return true;
+    }
+    return false;
+}
+
+static void RecordHookedAddrLocked(void* addr) {
+    if (addr && g_HookedAddrCount < static_cast<int>(_countof(g_HookedAddrs))) {
+        g_HookedAddrs[g_HookedAddrCount++] = addr;
+    }
+}
+
+static void HookRealSwapChainWrapperIfDistinct(void* fnPresent, void* fnPresent1, void* fnResize) {
+    std::lock_guard<std::mutex> lk(g_WrapHookMutex);
+    void* hookedP  = nullptr;
+    void* hookedP1 = nullptr;
+    void* hookedR  = nullptr;
+
+    if (!g_OrigPresentWrap && !IsAddrAlreadyHookedLocked(fnPresent)) {
+        if (MH_CreateHook(fnPresent, reinterpret_cast<void*>(&HookPresentWrap),
+                reinterpret_cast<void**>(&g_OrigPresentWrap)) == MH_OK &&
+            MH_EnableHook(fnPresent) == MH_OK) {
+            RecordHookedAddrLocked(fnPresent);
+            hookedP = fnPresent;
+        }
+    }
+    if (!g_OrigPresent1Wrap && !IsAddrAlreadyHookedLocked(fnPresent1)) {
+        if (MH_CreateHook(fnPresent1, reinterpret_cast<void*>(&HookPresent1Wrap),
+                reinterpret_cast<void**>(&g_OrigPresent1Wrap)) == MH_OK &&
+            MH_EnableHook(fnPresent1) == MH_OK) {
+            RecordHookedAddrLocked(fnPresent1);
+            hookedP1 = fnPresent1;
+        }
+    }
+    if (!g_OrigResizeBuffersWrap && !IsAddrAlreadyHookedLocked(fnResize)) {
+        if (MH_CreateHook(fnResize, reinterpret_cast<void*>(&HookResizeBuffersWrap),
+                reinterpret_cast<void**>(&g_OrigResizeBuffersWrap)) == MH_OK &&
+            MH_EnableHook(fnResize) == MH_OK) {
+            RecordHookedAddrLocked(fnResize);
+            hookedR = fnResize;
+        }
+    }
+    if (hookedP || hookedP1 || hookedR) {
+        RLOG("Detected wrapped SwapChain on UnrealWindow -> hooked wrapper vtable (Present=%p Present1=%p Resize=%p)",
+            hookedP, hookedP1, hookedR);
+    }
+}
+
+static HRESULT STDMETHODCALLTYPE HookCreateSwapChainForHwnd(
+    IDXGIFactory2* pFactory,
+    IUnknown* pDevice,
+    HWND hWnd,
+    const DXGI_SWAP_CHAIN_DESC1* pDesc,
+    const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* pFullscreenDesc,
+    IDXGIOutput* pRestrictToOutput,
+    IDXGISwapChain1** ppSwapChain)
+{
+    HRESULT hr = g_OrigCreateSwapChainForHwnd(
+        pFactory, pDevice, hWnd, pDesc, pFullscreenDesc, pRestrictToOutput, ppSwapChain);
+
+    if (!g_ShuttingDown.load(std::memory_order_relaxed) &&
+        SUCCEEDED(hr) && ppSwapChain && *ppSwapChain && hWnd && IsUnrealGameWindow(hWnd)) {
+        // 1. Capture exact D3D12 CommandQueue directly from pDevice (works across multi-GPU & COM wrappers)
+        if (pDevice) {
+            ID3D12CommandQueue* cmdQueue = nullptr;
+            if (SUCCEEDED(pDevice->QueryInterface(IID_PPV_ARGS(&cmdQueue))) && cmdQueue) {
+                if (cmdQueue->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT) {
+                    ID3D12CommandQueue* expected = nullptr;
+                    if (g_CapturedD3D12Queue.compare_exchange_strong(expected, cmdQueue)) {
+                        cmdQueue->AddRef();
+                        g_QueueCaptureDone.store(true, std::memory_order_relaxed);
+                        RLOG("Captured D3D12 CommandQueue directly from CreateSwapChainForHwnd (queue=%p, hwnd=0x%p)",
+                            cmdQueue, hWnd);
+                    }
+                }
+                cmdQueue->Release();
+            }
+        }
+
+        // 2. If ReShade / SpecialK / Streamline / RTSS wrapped the real UnrealWindow swapchain with a proxy vtable,
+        //    automatically hook that wrapper vtable too!
+        void** realVt = *reinterpret_cast<void***>(*ppSwapChain);
+        if (realVt) {
+            HookRealSwapChainWrapperIfDistinct(realVt[8], realVt[22], realVt[13]);
+        }
+    }
+    return hr;
+}
+
 // =============================================================================
 // Dummy SwapChain VTable Discovery (works on Windows 10/11 AND SteamOS/Proton!)
 // =============================================================================
-static bool ProbeD3D12VTables(HWND dummyHwnd, void** outPresent, void** outPresent1, void** outResize, void** outExecLists) {
+static bool ProbeD3D12VTables(HWND dummyHwnd, void** outPresent, void** outPresent1, void** outResize, void** outExecLists, void** outCreateSC) {
     HMODULE hDxgi  = LoadLibraryW(L"dxgi.dll");
     HMODULE hD3d12 = LoadLibraryW(L"d3d12.dll");
     if (!hDxgi || !hD3d12) return false;
@@ -1178,6 +1315,10 @@ static bool ProbeD3D12VTables(HWND dummyHwnd, void** outPresent, void** outPrese
 
     if (SUCCEEDED(fnFactory(IID_PPV_ARGS(&factory))) && factory &&
         SUCCEEDED(fnCreate(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&dev))) && dev) {
+        void** facVt = *reinterpret_cast<void***>(factory);
+        if (outCreateSC && facVt) {
+            *outCreateSC = facVt[15]; // IDXGIFactory2::CreateSwapChainForHwnd
+        }
         D3D12_COMMAND_QUEUE_DESC qd{};
         qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
         if (SUCCEEDED(dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue))) && queue) {
@@ -1255,18 +1396,14 @@ static bool ProbeD3D11VTables(HWND dummyHwnd, void** outPresent, void** outPrese
 }
 
 static DWORD WINAPI RenderHookInitThread(LPVOID) {
-    // Wait until Unreal Engine creates its main UnrealWindow AND loads dxgi + d3d12/d3d11.
-    // Waiting for UnrealWindow avoids racing UE4SS's early D3D11 GUI console (which loads d3d11.dll before UE5 loads d3d12.dll)
-    // and avoids early shader/Oodle init contention.
-    HWND unrealHwnd = nullptr;
-    for (int i = 0; i < 150 && !g_ShuttingDown.load(std::memory_order_relaxed); ++i) {
-        if (!unrealHwnd) unrealHwnd = FindUnrealGameWindow();
-        const bool hasDx = (GetModuleHandleW(L"dxgi.dll") != nullptr) &&
-                           (GetModuleHandleW(L"d3d12.dll") != nullptr || GetModuleHandleW(L"d3d11.dll") != nullptr);
-        if (unrealHwnd && hasDx) {
+    // Wait until UE5 loads dxgi.dll + d3d12.dll (polling every 50 ms so CreateSwapChainForHwnd is hooked BEFORE UE5 creates UnrealWindow's swapchain!).
+    // Waiting specifically for d3d12.dll prevents UE4SS's early D3D11 console from prematurely triggering a D3D11-only probe.
+    // Falls back to d3d11.dll only if d3d12.dll still has not loaded after 10 seconds.
+    for (int i = 0; i < 200 && !g_ShuttingDown.load(std::memory_order_relaxed); ++i) {
+        if (GetModuleHandleW(L"dxgi.dll") && GetModuleHandleW(L"d3d12.dll")) {
             break;
         }
-        Sleep(100);
+        Sleep(50);
     }
     if (g_ShuttingDown.load(std::memory_order_relaxed)) return 0;
 
@@ -1288,6 +1425,7 @@ static DWORD WINAPI RenderHookInitThread(LPVOID) {
     void* addrPresent1    = nullptr;
     void* addrResize      = nullptr;
     void* addrExecLists   = nullptr;
+    void* addrCreateSC    = nullptr;
     void* addrPresentAlt  = nullptr;
     void* addrPresent1Alt = nullptr;
     void* addrResizeAlt   = nullptr;
@@ -1297,11 +1435,10 @@ static DWORD WINAPI RenderHookInitThread(LPVOID) {
     const bool preferD3D11 = hasD3D11 && !hasD3D12;
     if (preferD3D11) {
         if (!ProbeD3D11VTables(dummyHwnd, &addrPresent, &addrPresent1, &addrResize)) {
-            ProbeD3D12VTables(dummyHwnd, &addrPresent, &addrPresent1, &addrResize, &addrExecLists);
+            ProbeD3D12VTables(dummyHwnd, &addrPresent, &addrPresent1, &addrResize, &addrExecLists, &addrCreateSC);
         }
     } else {
-        if (ProbeD3D12VTables(dummyHwnd, &addrPresent, &addrPresent1, &addrResize, &addrExecLists)) {
-            // Also probe legacy D3D11 swapchain vtable (CDXGISwapChainDWMLegacy) in case the game runs -dx11 while d3d12.dll is loaded
+        if (ProbeD3D12VTables(dummyHwnd, &addrPresent, &addrPresent1, &addrResize, &addrExecLists, &addrCreateSC)) {
             if (hasD3D11) {
                 ProbeD3D11VTables(dummyHwnd, &addrPresentAlt, &addrPresent1Alt, &addrResizeAlt);
                 if (addrPresentAlt  == addrPresent)  addrPresentAlt  = nullptr;
@@ -1327,56 +1464,71 @@ static DWORD WINAPI RenderHookInitThread(LPVOID) {
     }
 
     bool ok = true;
-    if (addrExecLists) {
-        if (MH_CreateHook(addrExecLists, reinterpret_cast<void*>(&HookExecuteCommandLists),
-                reinterpret_cast<void**>(&g_OrigExecuteCommandLists)) == MH_OK) {
-            if (MH_EnableHook(addrExecLists) == MH_OK) {
-                g_HookedExecListsTarget = addrExecLists;
+    {
+        std::lock_guard<std::mutex> lk(g_WrapHookMutex);
+        if (addrCreateSC) {
+            if (MH_CreateHook(addrCreateSC, reinterpret_cast<void*>(&HookCreateSwapChainForHwnd),
+                    reinterpret_cast<void**>(&g_OrigCreateSwapChainForHwnd)) == MH_OK) {
+                MH_EnableHook(addrCreateSC);
             }
         }
-    }
-    if (MH_CreateHook(addrResize, reinterpret_cast<void*>(&HookResizeBuffers),
-            reinterpret_cast<void**>(&g_OrigResizeBuffers)) == MH_OK) {
-        MH_EnableHook(addrResize);
-    } else {
-        ok = false;
-    }
-    if (MH_CreateHook(addrPresent, reinterpret_cast<void*>(&HookPresent),
-            reinterpret_cast<void**>(&g_OrigPresent)) == MH_OK) {
-        MH_EnableHook(addrPresent);
-    } else {
-        ok = false;
-    }
-    if (addrPresent1 && addrPresent1 != addrPresent) {
-        if (MH_CreateHook(addrPresent1, reinterpret_cast<void*>(&HookPresent1),
-                reinterpret_cast<void**>(&g_OrigPresent1)) == MH_OK) {
-            MH_EnableHook(addrPresent1);
+        if (addrExecLists) {
+            if (MH_CreateHook(addrExecLists, reinterpret_cast<void*>(&HookExecuteCommandLists),
+                    reinterpret_cast<void**>(&g_OrigExecuteCommandLists)) == MH_OK) {
+                if (MH_EnableHook(addrExecLists) == MH_OK) {
+                    g_HookedExecListsTarget = addrExecLists;
+                }
+            }
         }
-    }
-    if (addrResizeAlt) {
-        if (MH_CreateHook(addrResizeAlt, reinterpret_cast<void*>(&HookResizeBuffersAlt),
-                reinterpret_cast<void**>(&g_OrigResizeBuffersAlt)) == MH_OK) {
-            MH_EnableHook(addrResizeAlt);
+        if (MH_CreateHook(addrResize, reinterpret_cast<void*>(&HookResizeBuffers),
+                reinterpret_cast<void**>(&g_OrigResizeBuffers)) == MH_OK) {
+            MH_EnableHook(addrResize);
+            RecordHookedAddrLocked(addrResize);
+        } else {
+            ok = false;
         }
-    }
-    if (addrPresentAlt) {
-        if (MH_CreateHook(addrPresentAlt, reinterpret_cast<void*>(&HookPresentAlt),
-                reinterpret_cast<void**>(&g_OrigPresentAlt)) == MH_OK) {
-            MH_EnableHook(addrPresentAlt);
+        if (MH_CreateHook(addrPresent, reinterpret_cast<void*>(&HookPresent),
+                reinterpret_cast<void**>(&g_OrigPresent)) == MH_OK) {
+            MH_EnableHook(addrPresent);
+            RecordHookedAddrLocked(addrPresent);
+        } else {
+            ok = false;
         }
-    }
-    if (addrPresent1Alt && addrPresent1Alt != addrPresentAlt) {
-        if (MH_CreateHook(addrPresent1Alt, reinterpret_cast<void*>(&HookPresent1Alt),
-                reinterpret_cast<void**>(&g_OrigPresent1Alt)) == MH_OK) {
-            MH_EnableHook(addrPresent1Alt);
+        if (addrPresent1 && addrPresent1 != addrPresent) {
+            if (MH_CreateHook(addrPresent1, reinterpret_cast<void*>(&HookPresent1),
+                    reinterpret_cast<void**>(&g_OrigPresent1)) == MH_OK) {
+                MH_EnableHook(addrPresent1);
+                RecordHookedAddrLocked(addrPresent1);
+            }
+        }
+        if (addrResizeAlt) {
+            if (MH_CreateHook(addrResizeAlt, reinterpret_cast<void*>(&HookResizeBuffersAlt),
+                    reinterpret_cast<void**>(&g_OrigResizeBuffersAlt)) == MH_OK) {
+                MH_EnableHook(addrResizeAlt);
+                RecordHookedAddrLocked(addrResizeAlt);
+            }
+        }
+        if (addrPresentAlt) {
+            if (MH_CreateHook(addrPresentAlt, reinterpret_cast<void*>(&HookPresentAlt),
+                    reinterpret_cast<void**>(&g_OrigPresentAlt)) == MH_OK) {
+                MH_EnableHook(addrPresentAlt);
+                RecordHookedAddrLocked(addrPresentAlt);
+            }
+        }
+        if (addrPresent1Alt && addrPresent1Alt != addrPresentAlt) {
+            if (MH_CreateHook(addrPresent1Alt, reinterpret_cast<void*>(&HookPresent1Alt),
+                    reinterpret_cast<void**>(&g_OrigPresent1Alt)) == MH_OK) {
+                MH_EnableHook(addrPresent1Alt);
+                RecordHookedAddrLocked(addrPresent1Alt);
+            }
         }
     }
 
     TryInstallXInputHook();
 
     g_HooksInstalled.store(ok, std::memory_order_relaxed);
-    RLOG("DXGI Render Hooks installed (%s): UnrealHwnd=0x%p Present=%p Present1=%p Resize=%p ExecLists=%p AltPresent=%p",
-        ok ? "OK" : "PARTIAL", unrealHwnd, addrPresent, addrPresent1, addrResize, addrExecLists, addrPresentAlt);
+    RLOG("DXGI Render Hooks installed (%s): CreateSC=%p Present=%p Present1=%p Resize=%p ExecLists=%p AltPresent=%p",
+        ok ? "OK" : "PARTIAL", addrCreateSC, addrPresent, addrPresent1, addrResize, addrExecLists, addrPresentAlt);
     return 0;
 }
 

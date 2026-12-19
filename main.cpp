@@ -331,7 +331,7 @@ static void WriteDefaultIniIfMissing() {
     if (!f) return;
     static const char kDefaultIni[] =
         "; =============================================================================\r\n"
-        "; DQM4 Flat World & Monster Overlay Mod v4.2.3 - Configuration\r\n"
+        "; DQM4 Flat World & Monster Overlay Mod v4.3.0 - Configuration\r\n"
         "; Dragon Quest Monsters: The Withered World (PC / Steam / Steam Deck)\r\n"
         "; =============================================================================\r\n"
         "; In-game menu:\r\n"
@@ -4035,9 +4035,12 @@ static DWORD WINAPI ModWorkerThread(LPVOID) {
     // Open log file with read-sharing so it can be inspected while the game runs
     g_LogFile = _wfsopen(g_LogPath, L"w", _SH_DENYWR);
     LogMsg("============================================================");
-    LogMsg("DQM4 Flat World & Monster Overlay v4.2.3 starting...");
+    LogMsg("DQM4 Flat World & Monster Overlay v4.3.0 starting...");
 
     LoadConfig();
+    // Start DXGI/D3D12 render hook early in parallel with UE5 pattern scanning so CreateSwapChainForHwnd
+    // is hooked BEFORE UE5 creates UnrealWindow's swapchain (maximum compatibility with ReShade, SpecialK, RTSS, Streamline, etc.)
+    StartRenderHook(LogMsg);
     if (!g_Cfg.Enabled) {
         std::string keyName = FormatMenuKeyName(g_Cfg.MenuKey);
         LogMsg("Mod starts disabled (Enabled=0 in DQM4FlatWorld.ini). Press %s or L3+RB in-game to open settings.", keyName.c_str());
@@ -4505,7 +4508,6 @@ static DWORD WINAPI ModWorkerThread(LPVOID) {
     GuiCallbacks guiCb{ GuiGetCurrentConfig, GuiGetSavedConfig, GuiApplyConfig, GuiSaveConfig };
     InitSettingsGui(guiCb);
     StartMonsterOverlay();
-    StartRenderHook(LogMsg);
 
     return 0;
 }

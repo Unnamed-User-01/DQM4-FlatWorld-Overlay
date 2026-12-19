@@ -105,6 +105,7 @@ void InitSettingsGui(const GuiCallbacks& cb) {
 
 void ToggleSettingsMenu() {
     std::lock_guard<std::mutex> lk(g_GuiMutex);
+    if (!g_Cb.GetCurrentConfig) return;
     if (g_MenuOpen.load(std::memory_order_relaxed)) {
         g_MenuOpen.store(false, std::memory_order_relaxed);
         if (g_DirtySinceSave && g_Cb.ApplyConfig) {
@@ -178,7 +179,7 @@ void RenderSettingsMenuImGui() {
         ImGuiWindowFlags_NoCollapse |
         ImGuiWindowFlags_NoSavedSettings;
 
-    if (ImGui::Begin("DQM4 Flat World & Monster Overlay v4.2.3###DQM4Settings", &openFlag, wFlags)) {
+    if (ImGui::Begin("DQM4 Flat World & Monster Overlay v4.3.0###DQM4Settings", &openFlag, wFlags)) {
         // Handle gamepad B button cleanly (exits active slider first; closes menu only when idle)
         if (!ImGui::IsAnyItemActive() && ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false)) {
             openFlag = false;

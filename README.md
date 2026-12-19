@@ -6,7 +6,7 @@ It combines two independently toggleable features inside a single drop-in DLL wi
 1. **Flat World & Graphics Tweaks** — adjustable world curvature, curve edge fix, horizon fog opacity/distance, rim lighting, depth of field, FOV offset, full terrain detail (LOD 0), and live draw/shadow/monster spawn distance scaling.
 2. **Field Monster Info Overlay** — frame-synced overhead cards rendered directly inside the game's swapchain showing level, localized name, size, custom vector family icon & name, official rank (`G`–`X`), currently owned count (Main Party + Reserve + Monster Paddock), Monsterpedia status (`New` / `Seen` / `Recruited`), and spoiler-free Common & Rare drops (shown only once recruited).
 
-**Zero external dependencies**: Dear ImGui and MinHook are statically compiled into the single `winhttp.dll` — no UE4SS, no Mod Hub, no Lua runtime, no extra files, and no game archives or save files modified. Works in **Exclusive Fullscreen**, **Borderless Windowed**, **Windowed**, and **Steam Deck Gaming Mode (Proton / VKD3D-Proton / DXVK)** across both **DirectX 12** and **DirectX 11**. Coexists cleanly with `dsound.dll` mods such as *DQM4UltrawideFix*.
+**Zero external dependencies**: Dear ImGui and MinHook are statically compiled into the single `winhttp.dll` — no UE4SS, no Mod Hub, no Lua runtime, no extra files, and no game archives or save files modified. Works in **Exclusive Fullscreen**, **Borderless Windowed**, **Windowed**, and **Steam Deck Gaming Mode (Proton / VKD3D-Proton / DXVK)** on **DirectX 12**. Coexists cleanly with `dsound.dll` mods (e.g. *DQM4UltrawideFix*), **UE4SS** (`dwmapi.dll`) & UE4SS mods, and DirectX overlays (Steam Overlay, RTSS / Afterburner, ReShade, SpecialK, Discord, NVIDIA).
 
 ---
 

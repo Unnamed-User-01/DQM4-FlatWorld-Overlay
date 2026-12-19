@@ -331,7 +331,7 @@ static void WriteDefaultIniIfMissing() {
     if (!f) return;
     static const char kDefaultIni[] =
         "; =============================================================================\r\n"
-        "; DQM4 Flat World & Monster Overlay Mod v4.2.2 - Configuration\r\n"
+        "; DQM4 Flat World & Monster Overlay Mod v4.2.3 - Configuration\r\n"
         "; Dragon Quest Monsters: The Withered World (PC / Steam / Steam Deck)\r\n"
         "; =============================================================================\r\n"
         "; In-game menu:\r\n"
@@ -4035,7 +4035,7 @@ static DWORD WINAPI ModWorkerThread(LPVOID) {
     // Open log file with read-sharing so it can be inspected while the game runs
     g_LogFile = _wfsopen(g_LogPath, L"w", _SH_DENYWR);
     LogMsg("============================================================");
-    LogMsg("DQM4 Flat World & Monster Overlay v4.2.2 starting...");
+    LogMsg("DQM4 Flat World & Monster Overlay v4.2.3 starting...");
 
     LoadConfig();
     if (!g_Cfg.Enabled) {

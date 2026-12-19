@@ -78,6 +78,9 @@ static HANDLE g_InitThread = nullptr;
 static FnPresent             g_OrigPresent = nullptr;
 static FnPresent1            g_OrigPresent1 = nullptr;
 static FnResizeBuffers       g_OrigResizeBuffers = nullptr;
+static FnPresent             g_OrigPresentAlt = nullptr;
+static FnPresent1            g_OrigPresent1Alt = nullptr;
+static FnResizeBuffers       g_OrigResizeBuffersAlt = nullptr;
 static FnExecuteCommandLists g_OrigExecuteCommandLists = nullptr;
 static void*                 g_HookedExecListsTarget = nullptr;
 static FnXInputGetState      g_OrigXInputGetState = nullptr;
@@ -111,6 +114,9 @@ static constexpr UINT kSrvHeapSize = 64;
 static std::atomic<ID3D12Device*>       g_CapturedD3D12Device{ nullptr };
 static std::atomic<ID3D12CommandQueue*> g_CapturedD3D12Queue{ nullptr };
 static std::atomic<bool>                g_QueueCaptureDone{ false };
+static std::atomic<uint32_t>            g_ExecListsSeen{ 0 };
+static std::atomic<uint32_t>            g_ExecListsDirectSeen{ 0 };
+static std::atomic<uint32_t>            g_ExecListsDevMismatch{ 0 };
 static ID3D12Device*               g_D3D12Device = nullptr;
 static ID3D12CommandQueue*         g_D3D12Queue = nullptr;
 static ID3D12DescriptorHeap*       g_D3D12RtvHeap = nullptr;
@@ -601,8 +607,18 @@ static void DetachExecuteCommandListsHook() {
 }
 
 static bool InitD3D12Renderer(IDXGISwapChain* pSwapChain, ID3D12Device* dev, ID3D12CommandQueue* queue) {
+    static int s_FailCount = 0;
+    if (s_FailCount >= 3) return false;
+    auto failStep = [&](const char* step, HRESULT hr) -> bool {
+        if (++s_FailCount == 1) {
+            RLOG("InitD3D12Renderer FAILED at %s (hr=0x%08X, fmt=%d)", step, static_cast<unsigned>(hr), static_cast<int>(g_D3D12RtvFormat));
+        }
+        return false;
+    };
+
     DXGI_SWAP_CHAIN_DESC sd{};
-    if (FAILED(pSwapChain->GetDesc(&sd)) || !sd.OutputWindow) return false;
+    HRESULT hr = pSwapChain->GetDesc(&sd);
+    if (FAILED(hr) || !sd.OutputWindow) return failStep("GetDesc", hr);
 
     g_D3D12Device = dev;
     g_D3D12Device->AddRef();
@@ -618,7 +634,8 @@ static bool InitD3D12Renderer(IDXGISwapChain* pSwapChain, ID3D12Device* dev, ID3
     rtvDesc.Type           = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
     rtvDesc.NumDescriptors = kMaxBuffers;
     rtvDesc.Flags          = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
-    if (FAILED(g_D3D12Device->CreateDescriptorHeap(&rtvDesc, IID_PPV_ARGS(&g_D3D12RtvHeap)))) return false;
+    hr = g_D3D12Device->CreateDescriptorHeap(&rtvDesc, IID_PPV_ARGS(&g_D3D12RtvHeap));
+    if (FAILED(hr)) return failStep("CreateRtvHeap", hr);
     g_D3D12RtvInc = g_D3D12Device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
 
     // Shader-visible SRV descriptor heap (for ImGui 1.93+ dynamic font textures)
@@ -626,37 +643,37 @@ static bool InitD3D12Renderer(IDXGISwapChain* pSwapChain, ID3D12Device* dev, ID3
     srvDesc.Type           = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
     srvDesc.NumDescriptors = kSrvHeapSize;
     srvDesc.Flags          = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-    if (FAILED(g_D3D12Device->CreateDescriptorHeap(&srvDesc, IID_PPV_ARGS(&g_D3D12SrvHeap)))) return false;
+    hr = g_D3D12Device->CreateDescriptorHeap(&srvDesc, IID_PPV_ARGS(&g_D3D12SrvHeap));
+    if (FAILED(hr)) return failStep("CreateSrvHeap", hr);
     g_D3D12SrvInc = g_D3D12Device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     g_SrvUsedMask = 0;
 
     // Per-frame command allocators
     for (UINT i = 0; i < kMaxBuffers; ++i) {
-        if (FAILED(g_D3D12Device->CreateCommandAllocator(
-                D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&g_D3D12Frames[i].CommandAllocator)))) {
-            return false;
-        }
+        hr = g_D3D12Device->CreateCommandAllocator(
+            D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&g_D3D12Frames[i].CommandAllocator));
+        if (FAILED(hr)) return failStep("CreateCommandAllocator", hr);
         g_D3D12Frames[i].FenceValue = 0;
     }
 
-    if (FAILED(g_D3D12Device->CreateCommandList(
-            0, D3D12_COMMAND_LIST_TYPE_DIRECT, g_D3D12Frames[0].CommandAllocator, nullptr,
-            IID_PPV_ARGS(&g_D3D12CmdList)))) {
-        return false;
-    }
+    hr = g_D3D12Device->CreateCommandList(
+        0, D3D12_COMMAND_LIST_TYPE_DIRECT, g_D3D12Frames[0].CommandAllocator, nullptr,
+        IID_PPV_ARGS(&g_D3D12CmdList));
+    if (FAILED(hr)) return failStep("CreateCommandList", hr);
     g_D3D12CmdList->Close();
 
-    if (FAILED(g_D3D12Device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_D3D12Fence)))) return false;
+    hr = g_D3D12Device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_D3D12Fence));
+    if (FAILED(hr)) return failStep("CreateFence", hr);
     g_D3D12FenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     g_D3D12FenceValue = 0;
 
-    if (!CreateD3D12BackBuffers(pSwapChain)) return false;
+    if (!CreateD3D12BackBuffers(pSwapChain)) return failStep("CreateBackBuffers", E_FAIL);
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     SetupImGuiStyleAndFonts();
 
-    if (!ImGui_ImplWin32_Init(sd.OutputWindow)) return false;
+    if (!ImGui_ImplWin32_Init(sd.OutputWindow)) return failStep("ImGui_ImplWin32_Init", E_FAIL);
 
     ImGui_ImplDX12_InitInfo initInfo{};
     initInfo.Device               = g_D3D12Device;
@@ -667,7 +684,7 @@ static bool InitD3D12Renderer(IDXGISwapChain* pSwapChain, ID3D12Device* dev, ID3
     initInfo.SrvDescriptorHeap    = g_D3D12SrvHeap;
     initInfo.SrvDescriptorAllocFn = SrvDescriptorAlloc;
     initInfo.SrvDescriptorFreeFn  = SrvDescriptorFree;
-    if (!ImGui_ImplDX12_Init(&initInfo)) return false;
+    if (!ImGui_ImplDX12_Init(&initInfo)) return failStep("ImGui_ImplDX12_Init", E_FAIL);
 
     AttachWndProc(sd.OutputWindow);
     g_ActiveSwapChain = pSwapChain;
@@ -694,20 +711,27 @@ static bool CreateD3D11Rtv(IDXGISwapChain* pSwapChain) {
 }
 
 static bool InitD3D11Renderer(IDXGISwapChain* pSwapChain, ID3D11Device* dev) {
+    static int s_FailCount = 0;
+    if (s_FailCount >= 3) return false;
+    auto failStep = [&](const char* step) -> bool {
+        if (++s_FailCount == 1) RLOG("InitD3D11Renderer FAILED at %s", step);
+        return false;
+    };
+
     DXGI_SWAP_CHAIN_DESC sd{};
-    if (FAILED(pSwapChain->GetDesc(&sd)) || !sd.OutputWindow) return false;
+    if (FAILED(pSwapChain->GetDesc(&sd)) || !sd.OutputWindow) return failStep("GetDesc");
 
     g_D3D11Device = dev;
     g_D3D11Device->AddRef();
     g_D3D11Device->GetImmediateContext(&g_D3D11Context);
-    if (!g_D3D11Context || !CreateD3D11Rtv(pSwapChain)) return false;
+    if (!g_D3D11Context || !CreateD3D11Rtv(pSwapChain)) return failStep("CreateRtv");
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     SetupImGuiStyleAndFonts();
 
-    if (!ImGui_ImplWin32_Init(sd.OutputWindow)) return false;
-    if (!ImGui_ImplDX11_Init(g_D3D11Device, g_D3D11Context)) return false;
+    if (!ImGui_ImplWin32_Init(sd.OutputWindow)) return failStep("ImGui_ImplWin32_Init");
+    if (!ImGui_ImplDX11_Init(g_D3D11Device, g_D3D11Context)) return failStep("ImGui_ImplDX11_Init");
 
     AttachWndProc(sd.OutputWindow);
     g_ActiveSwapChain = pSwapChain;
@@ -758,9 +782,11 @@ static void STDMETHODCALLTYPE HookExecuteCommandLists(
     ID3D12CommandList* const* ppCommandLists)
 {
     if (!g_QueueCaptureDone.load(std::memory_order_relaxed) && !g_ShuttingDown.load(std::memory_order_relaxed)) {
+        g_ExecListsSeen.fetch_add(1, std::memory_order_relaxed);
         ID3D12Device* wantedDev = g_CapturedD3D12Device.load(std::memory_order_relaxed);
         if (wantedDev && !g_CapturedD3D12Queue.load(std::memory_order_relaxed) && pQueue) {
             if (pQueue->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT) {
+                g_ExecListsDirectSeen.fetch_add(1, std::memory_order_relaxed);
                 ID3D12Device* qDev = nullptr;
                 if (SUCCEEDED(pQueue->GetDevice(IID_PPV_ARGS(&qDev))) && qDev) {
                     bool sameDev = (qDev == wantedDev);
@@ -780,6 +806,8 @@ static void STDMETHODCALLTYPE HookExecuteCommandLists(
                             pQueue->AddRef();
                             g_QueueCaptureDone.store(true, std::memory_order_relaxed);
                         }
+                    } else {
+                        g_ExecListsDevMismatch.fetch_add(1, std::memory_order_relaxed);
                     }
                     qDev->Release();
                 }
@@ -789,14 +817,7 @@ static void STDMETHODCALLTYPE HookExecuteCommandLists(
     g_OrigExecuteCommandLists(pQueue, NumCommandLists, ppCommandLists);
 }
 
-static HRESULT STDMETHODCALLTYPE HookResizeBuffers(
-    IDXGISwapChain* pSwapChain,
-    UINT BufferCount,
-    UINT Width,
-    UINT Height,
-    DXGI_FORMAT NewFormat,
-    UINT SwapChainFlags)
-{
+static void OnSwapChainResizeBuffers(IDXGISwapChain* pSwapChain) {
     std::lock_guard<std::mutex> lk(g_RenderMutex);
     if (g_ImGuiReady && pSwapChain == g_ActiveSwapChain) {
         if (g_Api == RenderApi::D3D12) {
@@ -808,7 +829,30 @@ static HRESULT STDMETHODCALLTYPE HookResizeBuffers(
             g_RtvsDirty = true;
         }
     }
+}
+
+static HRESULT STDMETHODCALLTYPE HookResizeBuffers(
+    IDXGISwapChain* pSwapChain,
+    UINT BufferCount,
+    UINT Width,
+    UINT Height,
+    DXGI_FORMAT NewFormat,
+    UINT SwapChainFlags)
+{
+    OnSwapChainResizeBuffers(pSwapChain);
     return g_OrigResizeBuffers(pSwapChain, BufferCount, Width, Height, NewFormat, SwapChainFlags);
+}
+
+static HRESULT STDMETHODCALLTYPE HookResizeBuffersAlt(
+    IDXGISwapChain* pSwapChain,
+    UINT BufferCount,
+    UINT Width,
+    UINT Height,
+    DXGI_FORMAT NewFormat,
+    UINT SwapChainFlags)
+{
+    OnSwapChainResizeBuffers(pSwapChain);
+    return g_OrigResizeBuffersAlt(pSwapChain, BufferCount, Width, Height, NewFormat, SwapChainFlags);
 }
 
 static void OnSwapChainPresent(IDXGISwapChain* pSwapChain) {
@@ -850,6 +894,15 @@ static void OnSwapChainPresent(IDXGISwapChain* pSwapChain) {
                 ID3D12CommandQueue* q = g_CapturedD3D12Queue.load(std::memory_order_relaxed);
                 if (q) {
                     InitD3D12Renderer(pSwapChain, dev12, q);
+                } else {
+                    static uint32_t s_WaitQueueFrames = 0;
+                    if (++s_WaitQueueFrames == 60) {
+                        RLOG("WARNING: Present reached UnrealWindow (%ux%u, fmt=%d) but D3D12 CommandQueue not captured yet (ExecLists=%u, Direct=%u, DevMismatch=%u)",
+                            sd.BufferDesc.Width, sd.BufferDesc.Height, static_cast<int>(sd.BufferDesc.Format),
+                            g_ExecListsSeen.load(std::memory_order_relaxed),
+                            g_ExecListsDirectSeen.load(std::memory_order_relaxed),
+                            g_ExecListsDevMismatch.load(std::memory_order_relaxed));
+                    }
                 }
                 dev12->Release();
             } else {
@@ -857,6 +910,13 @@ static void OnSwapChainPresent(IDXGISwapChain* pSwapChain) {
                 if (SUCCEEDED(pSwapChain->GetDevice(IID_PPV_ARGS(&dev11))) && dev11) {
                     InitD3D11Renderer(pSwapChain, dev11);
                     dev11->Release();
+                } else {
+                    static bool s_LoggedNoDev = false;
+                    if (!s_LoggedNoDev) {
+                        s_LoggedNoDev = true;
+                        RLOG("WARNING: Present on UnrealWindow (%ux%u) failed GetDevice for both D3D12 and D3D11",
+                            sd.BufferDesc.Width, sd.BufferDesc.Height);
+                    }
                 }
             }
         }
@@ -1069,6 +1129,33 @@ static HRESULT STDMETHODCALLTYPE HookPresent1(
     return g_OrigPresent1(pSwapChain, SyncInterval, PresentFlags, pPresentParameters);
 }
 
+static HRESULT STDMETHODCALLTYPE HookPresentAlt(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT Flags) {
+    if (!g_InPresentHook && !g_ShuttingDown.load(std::memory_order_relaxed) && pSwapChain && !(Flags & DXGI_PRESENT_TEST)) {
+        g_InPresentHook = true;
+        OnSwapChainPresent(pSwapChain);
+        HRESULT hr = g_OrigPresentAlt(pSwapChain, SyncInterval, Flags);
+        g_InPresentHook = false;
+        return hr;
+    }
+    return g_OrigPresentAlt(pSwapChain, SyncInterval, Flags);
+}
+
+static HRESULT STDMETHODCALLTYPE HookPresent1Alt(
+    IDXGISwapChain1* pSwapChain,
+    UINT SyncInterval,
+    UINT PresentFlags,
+    const DXGI_PRESENT_PARAMETERS* pPresentParameters)
+{
+    if (!g_InPresentHook && !g_ShuttingDown.load(std::memory_order_relaxed) && pSwapChain && !(PresentFlags & DXGI_PRESENT_TEST)) {
+        g_InPresentHook = true;
+        OnSwapChainPresent(pSwapChain);
+        HRESULT hr = g_OrigPresent1Alt(pSwapChain, SyncInterval, PresentFlags, pPresentParameters);
+        g_InPresentHook = false;
+        return hr;
+    }
+    return g_OrigPresent1Alt(pSwapChain, SyncInterval, PresentFlags, pPresentParameters);
+}
+
 // =============================================================================
 // Dummy SwapChain VTable Discovery (works on Windows 10/11 AND SteamOS/Proton!)
 // =============================================================================
@@ -1197,10 +1284,13 @@ static DWORD WINAPI RenderHookInitThread(LPVOID) {
         return 0;
     }
 
-    void* addrPresent   = nullptr;
-    void* addrPresent1  = nullptr;
-    void* addrResize    = nullptr;
-    void* addrExecLists = nullptr;
+    void* addrPresent     = nullptr;
+    void* addrPresent1    = nullptr;
+    void* addrResize      = nullptr;
+    void* addrExecLists   = nullptr;
+    void* addrPresentAlt  = nullptr;
+    void* addrPresent1Alt = nullptr;
+    void* addrResizeAlt   = nullptr;
 
     const bool hasD3D12 = (GetModuleHandleW(L"d3d12.dll") != nullptr);
     const bool hasD3D11 = (GetModuleHandleW(L"d3d11.dll") != nullptr);
@@ -1210,7 +1300,15 @@ static DWORD WINAPI RenderHookInitThread(LPVOID) {
             ProbeD3D12VTables(dummyHwnd, &addrPresent, &addrPresent1, &addrResize, &addrExecLists);
         }
     } else {
-        if (!ProbeD3D12VTables(dummyHwnd, &addrPresent, &addrPresent1, &addrResize, &addrExecLists)) {
+        if (ProbeD3D12VTables(dummyHwnd, &addrPresent, &addrPresent1, &addrResize, &addrExecLists)) {
+            // Also probe legacy D3D11 swapchain vtable (CDXGISwapChainDWMLegacy) in case the game runs -dx11 while d3d12.dll is loaded
+            if (hasD3D11) {
+                ProbeD3D11VTables(dummyHwnd, &addrPresentAlt, &addrPresent1Alt, &addrResizeAlt);
+                if (addrPresentAlt  == addrPresent)  addrPresentAlt  = nullptr;
+                if (addrPresent1Alt == addrPresent1 || addrPresent1Alt == addrPresent) addrPresent1Alt = nullptr;
+                if (addrResizeAlt   == addrResize)   addrResizeAlt   = nullptr;
+            }
+        } else {
             ProbeD3D11VTables(dummyHwnd, &addrPresent, &addrPresent1, &addrResize);
         }
     }
@@ -1255,12 +1353,30 @@ static DWORD WINAPI RenderHookInitThread(LPVOID) {
             MH_EnableHook(addrPresent1);
         }
     }
+    if (addrResizeAlt) {
+        if (MH_CreateHook(addrResizeAlt, reinterpret_cast<void*>(&HookResizeBuffersAlt),
+                reinterpret_cast<void**>(&g_OrigResizeBuffersAlt)) == MH_OK) {
+            MH_EnableHook(addrResizeAlt);
+        }
+    }
+    if (addrPresentAlt) {
+        if (MH_CreateHook(addrPresentAlt, reinterpret_cast<void*>(&HookPresentAlt),
+                reinterpret_cast<void**>(&g_OrigPresentAlt)) == MH_OK) {
+            MH_EnableHook(addrPresentAlt);
+        }
+    }
+    if (addrPresent1Alt && addrPresent1Alt != addrPresentAlt) {
+        if (MH_CreateHook(addrPresent1Alt, reinterpret_cast<void*>(&HookPresent1Alt),
+                reinterpret_cast<void**>(&g_OrigPresent1Alt)) == MH_OK) {
+            MH_EnableHook(addrPresent1Alt);
+        }
+    }
 
     TryInstallXInputHook();
 
     g_HooksInstalled.store(ok, std::memory_order_relaxed);
-    RLOG("DXGI Render Hooks installed (%s): UnrealHwnd=0x%p Present=%p Present1=%p ResizeBuffers=%p ExecLists=%p",
-        ok ? "OK" : "PARTIAL", unrealHwnd, addrPresent, addrPresent1, addrResize, addrExecLists);
+    RLOG("DXGI Render Hooks installed (%s): UnrealHwnd=0x%p Present=%p Present1=%p Resize=%p ExecLists=%p AltPresent=%p",
+        ok ? "OK" : "PARTIAL", unrealHwnd, addrPresent, addrPresent1, addrResize, addrExecLists, addrPresentAlt);
     return 0;
 }
 
